@@ -28,7 +28,7 @@ function tx(store, mode, fn) {
 }
 
 export const emptyState = () => ({
-  version: 1, bankrolls: [], tickets: [], transactions: [], audit: [], settings: { currency: '€' },
+  version: 1, bankrolls: [], tickets: [], transactions: [], audit: [], books: {}, settings: { currency: '€' },
 });
 
 export async function loadState() {

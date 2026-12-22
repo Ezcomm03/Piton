@@ -11,6 +11,7 @@ Piton ne place jamais de pari et ne fait jamais de retrait à ta place.
 - Statistiques (Historique → Stats) : bénéfice net, ROI, taux de réussite, séries, plus forte baisse (drawdown), courbe du bénéfice, détail par mois, bookmaker, sport, type de pari et tranche de cote. Filtres par période, sur la date de règlement ou la date du pari.
 - Export CSV pour Excel (tickets et mouvements), en plus de la sauvegarde JSON.
 - Plusieurs tickets en cours dans une montante : Piton prévient et les additionne.
+- Bookmakers (Bankrolls → Bookmakers) : un onglet par bookmaker avec son solde calculé (montantes et paris à côté), l'argent en jeu, les dépôts et retraits, les stats et les paris. « Mon solde réel » compare avec le solde affiché par le bookmaker et peut aligner Piton (l'écart est noté dans le journal).
 - Tableau de bord par montante (les autres paris ne sont pas mélangés) : palier actuel, paris joués, gagnés et perdus, total misé, total gagné, en cours, sécurisé, bilan réel, tableau des paliers passés et prévus.
 - Scanner de captures : lecture **sur le téléphone** (Tesseract.js). Les champs incertains sont surlignés et il y a toujours une confirmation avant d'enregistrer.
 - Détection des doublons (même image, même référence ou mêmes caractéristiques), des images sans rapport et des captures de résultat.
@@ -34,7 +35,7 @@ Pense à exporter une sauvegarde de temps en temps (Réglages → Exporter).
 
 ## Développement
 ```
-node --test tests/engine.test.mjs tests/parser.test.mjs tests/plan.test.mjs tests/stats.test.mjs   # tests
+node --test tests/engine.test.mjs tests/parser.test.mjs tests/plan.test.mjs tests/stats.test.mjs tests/books.test.mjs   # tests
 # Logo : icons/icon-1024.png (source), déclinée en 512, 192, 180 (iPhone), 96 (en-tête) et 32 (favicon).
 ```
 Après une modification, change `VERSION` dans `sw.js` pour forcer la mise à jour du cache.

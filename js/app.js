@@ -8,6 +8,7 @@ import {
 import { parseTicketText } from './parser.js';
 import { planOf, nextAction, projectToGoal, dashboardStats, DEFAULT_PLAN } from './plan.js';
 import { filterTickets, computeStats, summary, settledDate, ticketsCSV, transactionsCSV } from './stats.js';
+import { listBookmakers, allAccounts, bmKey, adjustmentTx } from './books.js';
 import * as db from './db.js';
 
 // ---------------- État ----------------
@@ -300,7 +301,7 @@ views.home = () => {
     ${S.bankrolls.length ? `<section class="hero card">
       <div><span class="lbl">Gains sécurisés (retirés)</span><div class="big pos">${fmtMoney(secured, S.settings.currency)}</div></div>
       <div class="right"><span class="lbl">Engagé</span><div>${fmtMoney(exposed, S.settings.currency)}</div></div>
-    </section><p class="small muted">Seuls les paris rattachés à une montante sont comptés ici. Tes autres paris restent à part (« Hors montante »).</p>` : `<section class="card empty">
+    </section>${listBookmakers(S).length ? `<a class="card row between bm-link" href="#/books"><span>Chez tes bookmakers</span><b>${fmtMoney(allAccounts(S).total.balance, S.settings.currency)} ›</b></a>` : ''}<p class="small muted">Seuls les paris rattachés à une montante sont comptés ici. Tes autres paris restent à part (« Hors montante »).</p>` : `<section class="card empty">
       <h2>Bienvenue</h2><p>Crée ta première bankroll pour commencer le suivi.</p>
       <button class="btn primary" data-act="new-bankroll">Créer une bankroll</button></section>`}
     ${alerts.length ? `<h3>Alertes</h3><div class="list">${alerts.map((a) => `<div class="alert a-${a.level}">${a.html}</div>`).join('')}</div>` : ''}
@@ -312,7 +313,7 @@ views.home = () => {
 views.bankrolls = () => {
   const groups = ['active', 'paused', 'done', 'archived'];
   const label = { active: 'Actives', paused: 'En pause', done: 'Terminées', archived: 'Archivées' };
-  return `<header class="top"><h1>Bankrolls</h1><button class="btn small primary push" data-act="new-bankroll">＋ Nouvelle</button></header>
+  return `<header class="top"><h1>Bankrolls</h1><button class="btn small primary push" data-act="new-bankroll">＋ Nouvelle</button></header>${bmTabs()}
     ${groups.map((g) => {
       const list = S.bankrolls.filter((b) => b.status === g);
       if (!list.length) return '';
@@ -432,7 +433,7 @@ function reviewView() {
         <label class="${fieldCls(c, 'eventDate')}">Date de l'événement<input type="datetime-local" name="eventDate" value="${esc((d.eventDate || '').slice(0, 16).length === 10 ? `${d.eventDate}T00:00` : (d.eventDate || '').slice(0, 16))}"></label>
         <label>Compétition<input name="competition" value="${esc(d.competition)}"></label>
       </div>
-      <datalist id="bk-list">${[...new Set(S.bankrolls.flatMap((b) => b.bookmakers || []).concat(['Winamax', 'Betclic', 'Unibet', 'Parions Sport', 'PMU', 'Mise-o-jeu', 'Bet365']))].map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
+      <datalist id="bk-list">${[...new Set(listBookmakers(S).map((x) => x.name).concat(['Winamax', 'Betclic', 'Unibet', 'Parions Sport', 'PMU', 'Mise-o-jeu', 'Bet365']))].map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
       <h3>Sélections</h3>
       <div id="sels">${(d.selections.length ? d.selections : [{ event: '', pick: '', market: '', odds: '' }]).map(selRow).join('')}</div>
       <button type="button" class="btn small ghost" data-act="add-sel">＋ Ajouter une sélection</button>
@@ -718,6 +719,143 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
   <p class="small muted center">Piton v1.1 · usage personnel</p>`;
 
+// ---------------- Bookmakers ----------------
+/** Champ « chez quel bookmaker » pour un mouvement d'argent d'une montante. */
+function bmField(b, selected) {
+  const names = listBookmakers(S).map((x) => x.name);
+  const own = b?.bookmakers || [];
+  const sel = selected ?? (own.length === 1 ? own[0] : '');
+  return `<label>Chez quel bookmaker ?<select name="bookmaker">
+    <option value="" ${!sel ? 'selected' : ''}>Non précisé</option>
+    ${[...new Set([...own, ...names])].map((n) => `<option ${bmKey(n) === bmKey(sel) ? 'selected' : ''}>${esc(n)}</option>`).join('')}
+  </select></label>`;
+}
+
+const balTxt = (n) => fmtMoney(n, S.settings.currency);
+const bmTabs = () => `<div class="tabs"><a class="${location.hash.startsWith('#/books') ? '' : 'on'}" href="#/bankrolls">Montantes</a><a class="${location.hash.startsWith('#/books') ? 'on' : ''}" href="#/books">Bookmakers</a></div>`;
+
+views.books = (key) => {
+  const { list, total } = allAccounts(S);
+  const head = `<header class="top"><h1>Bookmakers</h1><button class="btn small primary push" data-act="bm-add">＋ Ajouter</button></header>${bmTabs()}`;
+  if (!list.length) {
+    return `${head}<section class="card empty"><p>Ajoute les bookmakers où tu joues (Winamax, Betclic…). Chacun aura son onglet avec son solde, ses paris et ses stats.</p>
+      <button class="btn primary" data-act="bm-add">Ajouter un bookmaker</button></section>`;
+  }
+  const cur = list.find((a) => a.key === key) || list[0];
+  const tabs = `<div class="bm-tabs">${list.map((a) => `<a class="${a.key === cur.key ? 'on' : ''}" href="#/books/${encodeURIComponent(a.key || '_')}"><span>${esc(a.name)}</span><small>${balTxt(a.balance)}</small></a>`).join('')}</div>`;
+  const s = cur.stats; const name = cur.name; const k = encodeURIComponent(cur.key || '_');
+  const recent = [...cur.tickets].sort((a, b) => (b.settledAt || b.createdAt || '').localeCompare(a.settledAt || a.createdAt || ''));
+  const open = recent.filter((t) => !isSettled(t.status));
+  const moveLabel = { deposit: 'Dépôt', withdrawal: 'Retrait', correction: 'Ajustement' };
+  const moves = [...cur.moves].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 15);
+  const sign = (t) => (t.type === TX.WITHDRAWAL ? -t.amount : t.amount);
+  return `${head}
+    <section class="card hero"><div><span class="lbl">Total chez tes bookmakers</span><div class="big">${balTxt(total.balance)}</div></div>
+      <div class="right"><span class="lbl">En jeu</span><div>${balTxt(total.inPlay)}</div></div></section>
+    ${tabs}
+    <section class="card dash">
+      <div class="row between"><div><span class="lbl">Solde chez ${esc(name)} (calculé)</span><div class="big">${balTxt(cur.balance)}</div></div>
+        <div class="right"><span class="lbl">En jeu</span><div>${balTxt(cur.inPlay)}</div></div></div>
+      ${cur.key === '' ? '<p class="small warn">Tickets ou mouvements sans bookmaker : ouvre-les et indique le bookmaker pour qu\'ils rejoignent le bon onglet.</p>' : cur.reported
+        ? `<p class="small">Solde réel indiqué le ${fmtDate(cur.reported.date)} : <b>${balTxt(cur.reported.amount)}</b>${cur.diff ? ` · <span class="warn">écart de ${cur.diff > 0 ? '+' : ''}${balTxt(cur.diff)} avec le calcul</span>` : ' · <span class="pos">identique ✓</span>'}</p>`
+        : '<p class="small muted">Indique le solde affiché dans l\'appli du bookmaker : Piton vérifiera que ses calculs collent.</p>'}
+      ${cur.balance < 0 && cur.key !== '' ? '<p class="small warn">Solde négatif : il manque sûrement un dépôt, ou l\'argent que tu avais déjà là-bas. Touche « Mon solde réel » pour partir du bon montant.</p>' : ''}
+      <div class="row gap wrap mt">
+        ${cur.key !== '' ? `<button class="btn small primary" data-act="bm-real" data-k="${k}">Mon solde réel</button>` : ''}
+        ${cur.key !== '' ? `<button class="btn small" data-act="bm-move" data-k="${k}" data-type="deposit">Dépôt</button><button class="btn small" data-act="bm-move" data-k="${k}" data-type="withdrawal">Retrait</button>` : ''}
+      </div>
+      <div class="dash-title">Argent</div>
+      <div class="grid3">
+        <div><span class="lbl">Déposé</span><b>${balTxt(cur.deposits)}</b></div>
+        <div><span class="lbl">Retiré</span><b class="pos">${balTxt(cur.withdrawals)}</b></div>
+        <div><span class="lbl">Ajustements</span><b>${balTxt(cur.adjustments)}</b></div>
+      </div>
+      <div class="dash-title">Paris</div>
+      <div class="grid3">
+        <div><span class="lbl">Bénéfice</span><b class="${s.profit >= 0 ? 'pos' : 'neg'}">${s.profit > 0 ? '+' : ''}${balTxt(s.profit)}</b></div>
+        <div><span class="lbl">ROI</span><b>${s.roi == null ? '—' : `${(s.roi * 100).toFixed(1).replace('.', ',')} %`}</b></div>
+        <div><span class="lbl">Réussite</span><b>${s.winRate == null ? '—' : `${Math.round(s.winRate * 100)} %`}</b></div>
+        <div><span class="lbl">Paris réglés</span><b>${s.count}</b></div>
+        <div><span class="lbl">Total misé</span><b>${balTxt(cur.staked)}</b></div>
+        <div><span class="lbl">Montante / à côté</span><b>${cur.montanteTickets} / ${cur.outsideTickets}</b></div>
+      </div>
+    </section>
+    ${open.length ? `<h3>En cours chez ${esc(name)}</h3><div class="list">${open.map(ticketRow).join('')}</div>` : ''}
+    <h3>Derniers paris</h3><div class="list">${recent.filter((t) => isSettled(t.status)).slice(0, 10).map(ticketRow).join('') || '<p class="muted">Aucun pari réglé.</p>'}</div>
+    ${cur.key !== '' && recent.length > 10 ? `<button class="btn small ghost mt" data-act="bm-history" data-name="${esc(name)}">Tout voir dans l'historique</button>` : ''}
+    <h3>Mouvements d'argent</h3><div class="list">${moves.map((t) => `<div class="item small"><div class="grow">${moveLabel[t.type]}${t.bankrollId ? ` · ${esc(bk(t.bankrollId)?.name || '')}` : ' · hors montante'}${t.note ? ` — <span class="muted">${esc(t.note)}</span>` : ''}<div class="muted">${fmtDateTime(t.date)}</div></div><div class="${sign(t) >= 0 ? 'pos' : 'neg'}">${sign(t) >= 0 ? '+' : ''}${balTxt(sign(t))}</div></div>`).join('') || '<p class="muted">Aucun dépôt ni retrait noté chez ce bookmaker.</p>'}</div>`;
+};
+
+const accountOf = (k) => { const key = k === '_' ? '' : k; return allAccounts(S).list.find((a) => a.key === key); };
+
+function bmAddSheet() {
+  openSheet(`<h2>Ajouter un bookmaker</h2><form id="bm-form" class="form">
+    <label>Nom<input name="name" required list="bk-list-add" placeholder="Winamax" autofocus></label>
+    <datalist id="bk-list-add">${['Winamax', 'Betclic', 'Unibet', 'Parions Sport', 'PMU', 'Mise-o-jeu', 'Bet365', 'Pinnacle'].map((x) => `<option value="${x}">`).join('')}</datalist>
+    <div class="row gap"><button type="button" class="btn ghost grow" data-act="close-sheet">Annuler</button><button class="btn primary grow">Ajouter</button></div></form>`, (el) => {
+    el.querySelector('#bm-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = e.target.name.value.trim(); const key = bmKey(name); if (!key) return;
+      S.books[key] = { ...(S.books[key] || {}), name: S.books[key]?.name || name };
+      log('bookmaker_ajouté', { summary: name }); await persist(); closeSheet();
+      location.hash = `#/books/${encodeURIComponent(key)}`;
+    });
+  });
+}
+
+function bmRealSheet(k) {
+  const a = accountOf(k); if (!a) return;
+  openSheet(`<h2>Solde réel — ${esc(a.name)}</h2><form id="real-form" class="form">
+    <p class="small muted">Ouvre l'appli ${esc(a.name)} et recopie le solde affiché (hors paris en cours).</p>
+    <label>Solde affiché chez ${esc(a.name)}<input name="amount" inputmode="decimal" required autofocus></label>
+    <div id="real-prev" class="card small"></div>
+    <label class="check"><input type="checkbox" name="adjust" checked> Aligner le solde de Piton sur ce montant (l'écart est noté dans le journal)</label>
+    <div class="row gap"><button type="button" class="btn ghost grow" data-act="close-sheet">Annuler</button><button class="btn primary grow">Enregistrer</button></div></form>`, (el) => {
+    const f = el.querySelector('#real-form');
+    const upd = () => {
+      const v = num(f.amount.value); const diff = round2(v - a.balance);
+      el.querySelector('#real-prev').innerHTML = `<div>Calculé par Piton : <b>${balTxt(a.balance)}</b></div>${f.amount.value ? `<div>Écart : <b class="${diff ? 'warn' : 'pos'}">${diff > 0 ? '+' : ''}${balTxt(diff)}</b></div>
+        ${diff ? `<div class="muted">${a.moves.length || a.tickets.length ? 'Un écart vient souvent d\'un pari, d\'un dépôt, d\'un retrait ou d\'un bonus pas encore noté.' : 'Premier relevé : ce montant devient ton solde de départ chez ce bookmaker.'}</div>` : '<div class="pos">Tout colle ✓</div>'}` : ''}`;
+    };
+    f.addEventListener('input', upd); upd();
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = round2(num(f.amount.value));
+      S.books[a.key] = { ...(S.books[a.key] || {}), name: S.books[a.key]?.name || a.name, reported: { amount: v, date: new Date().toISOString() } };
+      const adj = f.adjust.checked ? adjustmentTx(a.key, a.name, a, v, makeTx) : null;
+      await commit(adj ? [adj] : [], 'solde_réel', { summary: `${a.name} : ${v}${adj ? ` (ajustement ${adj.amount})` : ''}` });
+      closeSheet(); toast(adj ? `Solde ${a.name} aligné (${adj.amount > 0 ? '+' : ''}${balTxt(adj.amount)} noté dans le journal).` : 'Solde réel enregistré.'); render();
+    });
+  });
+}
+
+function bmMoveSheet(k, type) {
+  const a = accountOf(k); if (!a) return;
+  const isW = type === 'withdrawal';
+  const brs = activeBankrolls();
+  const pre = brs.find((b) => (b.bookmakers || []).some((n) => bmKey(n) === a.key));
+  moneySheet({
+    title: `${isW ? 'Retrait' : 'Dépôt'} — ${a.name}`, b: null, confirmLabel: isW ? 'Enregistrer le retrait' : 'Enregistrer le dépôt',
+    fields: `<label>Pour quelle cagnotte ?<select name="bankrollId"><option value="">Hors montante (mes autres paris)</option>${brs.map((b) => `<option value="${b.id}" ${pre?.id === b.id ? 'selected' : ''}>Montante ${esc(b.name)}</option>`).join('')}</select></label>
+      <label>Note<input name="note"></label>${isW ? '<label class="check"><input type="checkbox" name="done" required> J\'ai réellement fait ce retrait chez le bookmaker</label>' : ''}`,
+    onPreview: (f) => {
+      const v = num(f.get('amount')); const b = bk(f.get('bankrollId'));
+      const line = `<div>Solde ${esc(a.name)} : ${balTxt(a.balance)} → <b>${balTxt(a.balance + (isW ? -v : v))}</b></div>`;
+      if (!b) return `${line}<div class="muted">Hors montante : ça ne touche à aucune cagnotte de montante.</div>`;
+      const st = computeBankroll(b, S.transactions, S.tickets);
+      return `${line}<div>Disponible ${esc(b.name)} : ${money(st.available, b)} → <b>${money(st.available + (isW ? -v : v), b)}</b></div>${isW && v > st.available ? '<div class="neg">Plus que le disponible de la montante.</div>' : ''}`;
+    },
+    onSubmit: async (f) => {
+      const v = round2(num(f.get('amount'))); if (!(v > 0)) return false;
+      const b = bk(f.get('bankrollId'));
+      if (b && isW && !simulateWithdrawal(b, computeBankroll(b, S.transactions, S.tickets), v).valid) { toast('Montant supérieur au disponible de la montante.'); return false; }
+      await commit([makeTx(b ? b.id : null, isW ? TX.WITHDRAWAL : TX.DEPOSIT, v, { bookmaker: a.name, note: f.get('note') || '' })],
+        isW ? 'retrait_confirmé' : 'dépôt', { bankrollId: b?.id || null, summary: `${v} chez ${a.name}${b ? '' : ' (hors montante)'}` });
+      toast(`${isW ? 'Retrait' : 'Dépôt'} de ${balTxt(v)} noté chez ${a.name}.`); return true;
+    },
+  });
+}
+
 // ---------------- Formulaires bankroll & mouvements ----------------
 function bankrollForm(b) {
   const r = b?.rules || {};
@@ -821,7 +959,7 @@ function moneySheet({ title, b, fields = '', confirmLabel, onPreview, onSubmit, 
 function withdrawSheet(b, prefill) {
   moneySheet({
     title: `Retrait — ${b.name}`, b, prefill, confirmLabel: 'Enregistrer le retrait',
-    fields: '<label class="check"><input type="checkbox" name="done" required> J\'ai réellement effectué ce retrait chez le bookmaker</label>',
+    fields: `${bmField(b)}<label class="check"><input type="checkbox" name="done" required> J'ai réellement effectué ce retrait chez le bookmaker</label>`,
     onPreview: (f) => {
       const st = computeBankroll(b, S.transactions, S.tickets);
       const sim = simulateWithdrawal(b, st, num(f.get('amount')));
@@ -836,7 +974,7 @@ function withdrawSheet(b, prefill) {
       const a = round2(num(f.get('amount')));
       const st = computeBankroll(b, S.transactions, S.tickets);
       if (!simulateWithdrawal(b, st, a).valid) { toast('Montant invalide.'); return false; }
-      await commit([makeTx(b.id, TX.WITHDRAWAL, a)], 'retrait_confirmé', { bankrollId: b.id, summary: `${a}` });
+      await commit([makeTx(b.id, TX.WITHDRAWAL, a, f.get('bookmaker') ? { bookmaker: f.get('bookmaker') } : {})], 'retrait_confirmé', { bankrollId: b.id, summary: `${a}` });
       toast(`Retrait de ${money(a, b)} enregistré. Gains sécurisés mis à jour.`); return true;
     },
   });
@@ -845,11 +983,11 @@ function withdrawSheet(b, prefill) {
 function depositSheet(b) {
   moneySheet({
     title: `Dépôt — ${b.name}`, b, confirmLabel: 'Enregistrer le dépôt',
-    fields: '<label>Note<input name="note" placeholder="Recharge"></label>',
+    fields: `${bmField(b)}<label>Note<input name="note" placeholder="Recharge"></label>`,
     onPreview: () => '<span class="muted">Un dépôt est de l\'argent frais : il augmente l\'argent investi, jamais les gains.</span>',
     onSubmit: async (f) => {
       const a = round2(num(f.get('amount'))); if (!(a > 0)) return false;
-      await commit([makeTx(b.id, TX.DEPOSIT, a, { note: f.get('note') })], 'dépôt', { bankrollId: b.id, summary: `${a}` });
+      await commit([makeTx(b.id, TX.DEPOSIT, a, { note: f.get('note'), ...(f.get('bookmaker') ? { bookmaker: f.get('bookmaker') } : {}) })], 'dépôt', { bankrollId: b.id, summary: `${a}` });
       toast('Dépôt enregistré.'); return true;
     },
   });
@@ -878,14 +1016,14 @@ function transferSheet(b) {
 function correctionSheet(b) {
   moneySheet({
     title: `Correction — ${b.name}`, b, confirmLabel: 'Enregistrer la correction',
-    fields: '<label>Raison (obligatoire)<input name="note" required placeholder="Écart avec le solde bookmaker"></label>',
+    fields: `${bmField(b)}<label>Raison (obligatoire)<input name="note" required placeholder="Écart avec le solde bookmaker"></label>`,
     onPreview: (f) => {
       const st = computeBankroll(b, S.transactions, S.tickets);
       return `<div>Montant signé : + ajoute, − retire.</div><div>Disponible : ${money(st.available, b)} → <b>${money(st.available + num(f.get('amount')), b)}</b></div>`;
     },
     onSubmit: async (f) => {
       const a = round2(num(f.get('amount'))); if (!a) return false;
-      await commit([makeTx(b.id, TX.CORRECTION, a, { note: f.get('note') })], 'correction', { bankrollId: b.id, summary: `${a} — ${f.get('note')}` });
+      await commit([makeTx(b.id, TX.CORRECTION, a, { note: f.get('note'), ...(f.get('bookmaker') ? { bookmaker: f.get('bookmaker') } : {}) })], 'correction', { bankrollId: b.id, summary: `${a} — ${f.get('note')}` });
       toast('Correction enregistrée dans le journal.'); return true;
     },
   });
@@ -1057,6 +1195,7 @@ function route() {
   switch (parts[0]) {
     case 'bankrolls': return { name: 'bankrolls', html: views.bankrolls() };
     case 'b': return { name: 'bankrolls', html: views.bankroll(parts[1]) };
+    case 'books': return { name: 'bankrolls', html: views.books(parts[1] ? decodeURIComponent(parts[1]).replace(/^_$/, '') : undefined) };
     case 't': return { name: 'history', html: views.ticket(parts[1]) };
     case 'scan': return { name: 'scan', html: views.scan(params) };
     case 'history': return { name: 'history', html: views.history() };
@@ -1136,6 +1275,10 @@ document.addEventListener('click', async (e) => {
       toast('Ticket supprimé.'); history.back(); break;
     }
     case 'hist-tab': histFilter.tab = el.dataset.tab; render(); break;
+    case 'bm-add': bmAddSheet(); break;
+    case 'bm-real': bmRealSheet(el.dataset.k); break;
+    case 'bm-move': bmMoveSheet(el.dataset.k, el.dataset.type); break;
+    case 'bm-history': histFilter = { ...histFilter, bm: el.dataset.name, tab: 'tickets' }; location.hash = '#/history'; break;
     case 'export-csv-list': {
       const name = (id2) => bk(id2)?.name || '';
       await shareFiles([new File([ticketsCSV(filterTickets(S.tickets, histFilter), name)], `piton-tickets-${today()}.csv`, { type: 'text/csv' })]);
