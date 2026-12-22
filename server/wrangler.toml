@@ -10,4 +10,4 @@ crons = ["*/5 * * * *"]
 # Stockage. L'identifiant est rempli à la création (npx wrangler kv namespace create PITON).
 [[kv_namespaces]]
 binding = "PITON"
-id = "A_REMPLIR"
+id = "282b3786cfef473ebfd89041018fde57"

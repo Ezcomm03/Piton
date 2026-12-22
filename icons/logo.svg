@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="8 16 400 400">
+<title>Piton</title>
+<defs>
+<radialGradient id="fond" cx="100%" cy="100%" r="65%"><stop stop-color="#00312b"/><stop offset="1" stop-color="#030e1c"/></radialGradient>
+<linearGradient id="acier" x1="35%" y1="0%" x2="65%" y2="100%"><stop stop-color="#a9bfd1"/><stop offset="1" stop-color="#91a9bd"/></linearGradient>
+<linearGradient id="vert" x1="35%" y1="0%" x2="65%" y2="100%"><stop stop-color="#7bffb9"/><stop offset="1" stop-color="#00c28a"/></linearGradient>
+<linearGradient id="coche" x1="35%" y1="0%" x2="65%" y2="100%"><stop stop-color="#a5ffce"/><stop offset="1" stop-color="#00ca64"/></linearGradient>
+<linearGradient id="roc" x1="35%" y1="0%" x2="65%" y2="100%"><stop stop-color="#253449"/><stop offset="1" stop-color="#162334"/></linearGradient>
+</defs>
+<rect id="Nuit" x="8" y="16" width="400" height="400" fill="url(#fond)"/>
+<g id="Paroi"><path fill="url(#roc)" d="M8 16H25L63 111 48 190 79 286 105 325 126 416H8Z"/><path fill="#192638" d="M8 146L32 173 60 300 108 346 126 416H8Z"/><path fill="#071325" d="M37 235L47 167 49 201Z"/></g>
+<path id="Anneau" fill="url(#vert)" fill-rule="evenodd" d="M248 153a93.4 95.2 0 1 1 0 190.4 93.4 95.2 0 1 1 0-190.4M248 177.5a65.3 68.8 0 1 1 0 137.6 65.3 68.8 0 1 1 0-137.6"/>
+<path id="Piton" fill="url(#acier)" d="M43 204.5L47 187Q143 145 203 117C211 113 228 86 262 88C303 91 325 135 307 174Q298 167 287 162C292 140 278 122 257 122C239 122 224 136 224 154C224 180 250 192 270 182Q281 186 289 194C243 226 216 185 192 186Q146 190 43 204.5Z"/>
+<path id="Reflet" fill="#e1ebf5" d="M46 191L47 187Q143 145 203 117C211 113 228 86 262 88Q297 91 310 129C286 91 242 101 216 133Q215 135 212 136Q158 156 46 191"/>
+<path id="Validation" fill="url(#coche)" d="M202 262Q198 257 203 252L206 249Q210 245 215 249L232 267 270 228 262 220 295 214 290.5 247 282.5 239.5 238 286Q232 293 225 286Z"/>
+</svg>
