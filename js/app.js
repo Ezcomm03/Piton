@@ -1,0 +1,922 @@
+// CLIMB — application (UI). Toute la logique financière passe par engine.js.
+import {
+  TX, TICKET_STATUS, STATUS_LABEL, round2, isSettled, totalOdds, potentialReturn,
+  computeBankroll, riskSignal, impliedProbability, withdrawalSuggestion, simulateWithdrawal,
+  findDuplicate, uid, makeTx, makeTransfer, settleTicketTxs, settlementAmount,
+  reverseTicketTxs, restakeTxs, fmtMoney,
+} from './engine.js';
+import { parseTicketText } from './parser.js';
+import * as db from './db.js';
+
+// ---------------- État ----------------
+let S = db.emptyState();
+let scanQueue = [];        // [{blob, hash}]
+let draft = null;          // ticket en cours de validation
+const imgUrls = new Map(); // cache d'URL d'images
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const today = () => new Date().toISOString().slice(0, 10);
+const fmtDate = (iso) => (iso ? new Date(iso).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: '2-digit' }) : '');
+const fmtDateTime = (iso) => (iso ? new Date(iso).toLocaleString('fr-FR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '');
+const num = (v) => { const n = Number(String(v ?? '').replace(',', '.').replace(/\s/g, '')); return Number.isFinite(n) ? n : 0; };
+const bk = (id) => S.bankrolls.find((b) => b.id === id);
+const tk = (id) => S.tickets.find((t) => t.id === id);
+const cur = (b) => b?.currency || S.settings.currency || '€';
+const money = (n, b) => fmtMoney(n, cur(b));
+const activeBankrolls = () => S.bankrolls.filter((b) => b.status === 'active');
+
+async function persist() { await db.saveState(S); }
+
+function log(action, details = {}) {
+  S.audit.push({ id: uid('log'), date: new Date().toISOString(), action, ...details });
+}
+
+async function commit(txs, action, details) {
+  for (const t of txs) S.transactions.push(t);
+  if (action) log(action, details);
+  await persist();
+}
+
+// ---------------- Toasts & feuilles ----------------
+function toast(msg, ms = 3500) {
+  const el = $('#toast');
+  el.textContent = msg; el.hidden = false; el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.classList.remove('show'); setTimeout(() => (el.hidden = true), 250); }, ms);
+}
+
+let sheetTimer;
+function openSheet(html, onMount) {
+  clearTimeout(sheetTimer); // une fermeture en cours ne doit pas effacer la nouvelle feuille
+  const root = $('#sheet');
+  root.innerHTML = `<div class="sheet-backdrop" data-act="close-sheet"></div><div class="sheet" role="dialog" aria-modal="true"><div class="grab"></div>${html}</div>`;
+  root.hidden = false;
+  requestAnimationFrame(() => root.classList.add('open'));
+  onMount?.(root.querySelector('.sheet'));
+}
+function closeSheet() {
+  const root = $('#sheet');
+  if (root.hidden) return;
+  root.classList.remove('open');
+  clearTimeout(sheetTimer);
+  sheetTimer = setTimeout(() => { root.hidden = true; root.innerHTML = ''; }, 200);
+}
+
+function confirmSheet({ title, body, ok = 'Confirmer', cancel = 'Annuler', danger = false }) {
+  return new Promise((resolve) => {
+    openSheet(`<h2>${esc(title)}</h2><div class="sheet-body">${body}</div>
+      <div class="row gap"><button class="btn ghost grow" data-x="no">${esc(cancel)}</button>
+      <button class="btn ${danger ? 'danger' : 'primary'} grow" data-x="yes">${esc(ok)}</button></div>`, (el) => {
+      el.addEventListener('click', (e) => {
+        const x = e.target.closest('[data-x]')?.dataset.x;
+        if (x) { closeSheet(); resolve(x === 'yes'); }
+      });
+    });
+    $('#sheet .sheet-backdrop').addEventListener('click', () => resolve(false), { once: true });
+  });
+}
+
+async function imgURL(id) {
+  if (!id) return '';
+  if (imgUrls.has(id)) return imgUrls.get(id);
+  const b = await db.getImage(id);
+  if (!b) return '';
+  const u = URL.createObjectURL(b); imgUrls.set(id, u); return u;
+}
+async function hydrateImages(root = document) {
+  for (const img of root.querySelectorAll('img[data-img]')) {
+    const u = await imgURL(img.dataset.img);
+    if (u) img.src = u; else img.closest('.shot')?.remove();
+  }
+}
+
+// ---------------- Rendu commun ----------------
+const signalChip = (sig) => `<span class="sig sig-${sig.level}" title="${esc(sig.reason)}">${esc(sig.label)}</span>`;
+const statusChip = (s) => `<span class="st st-${s}">${esc(STATUS_LABEL[s] || s)}</span>`;
+const modeChip = (b) => `<span class="chip">${b.mode === 'full' ? 'Full Auto' : 'Semi-Auto'}</span>`;
+
+function progressBar(p) {
+  return `<div class="bar"><div style="width:${Math.round(p * 100)}%"></div></div>`;
+}
+
+function ticketTitle(t) {
+  const sels = t.selections || [];
+  if (!sels.length) return t.bookmaker ? `Ticket ${t.bookmaker}` : 'Ticket';
+  if (sels.length === 1) return sels[0].event || 'Ticket';
+  return `Combiné · ${sels.length} sélections`;
+}
+
+function ticketRow(t) {
+  const b = bk(t.bankrollId);
+  return `<a class="item" href="#/t/${t.id}">
+    <div class="grow"><div class="item-title">${esc(ticketTitle(t))}</div>
+    <div class="muted small">${esc(b ? b.name : 'Hors montante')} · ${esc(t.bookmaker || '—')} · ${fmtDate(t.eventDate || t.createdAt)}</div></div>
+    <div class="right"><div>${money(t.stake, b)} <span class="muted small">@ ${totalOdds(t) || '—'}</span></div>${statusChip(t.status)}</div></a>`;
+}
+
+function alertsFor() {
+  const out = [];
+  const now = Date.now();
+  for (const t of S.tickets) {
+    if (t.status === TICKET_STATUS.REVIEW) out.push({ level: 'blue', html: `<a href="#/t/${t.id}">Résultat à vérifier — ${esc(ticketTitle(t))}</a>` });
+    else if (t.status === TICKET_STATUS.PENDING && t.eventDate) {
+      const ev = new Date(t.eventDate).getTime();
+      if (ev && now - ev > 3 * 3600e3) out.push({ level: 'blue', html: `<a href="#/t/${t.id}">Événement probablement terminé — indique le résultat affiché par ${esc(t.bookmaker || 'le bookmaker')} : ${esc(ticketTitle(t))}</a>` });
+    }
+  }
+  for (const b of activeBankrolls()) {
+    const st = computeBankroll(b, S.transactions, S.tickets);
+    const sug = withdrawalSuggestion(b, st);
+    if (sug) out.push({ level: 'green', html: `<a href="#/b/${b.id}">${esc(b.name)} — seuil de retrait atteint : retrait suggéré de ${money(sug.amount, b)}</a>` });
+    if (st.openCount === 0 && st.available > 0) out.push({ level: 'muted', html: `${esc(b.name)} — Palier ${st.step} en attente. Aucun ticket en cours. <span class="muted">Une journée sans pari est normale.</span>` });
+    if (b.dueDate && new Date(b.dueDate) < new Date() ) out.push({ level: 'muted', html: `${esc(b.name)} — échéance dépassée (${fmtDate(b.dueDate)}).` });
+  }
+  return out;
+}
+
+// ---------------- Écrans ----------------
+const views = {};
+
+views.home = () => {
+  const act = activeBankrolls();
+  let secured = 0; let exposed = 0;
+  const cards = act.map((b) => {
+    const st = computeBankroll(b, S.transactions, S.tickets);
+    secured += st.secured; exposed += st.exposed;
+    return `<a class="card bcard" href="#/b/${b.id}">
+      <div class="row between"><strong>${esc(b.name)}</strong>${modeChip(b)}</div>
+      <div class="kpis">
+        <div><span class="lbl">Disponible</span><b>${money(st.available, b)}</b></div>
+        <div><span class="lbl">Engagé</span><b>${money(st.exposed, b)}</b></div>
+        <div><span class="lbl">Sécurisé</span><b class="pos">${money(st.secured, b)}</b></div>
+      </div>
+      ${st.goal ? `<div class="row between small muted"><span>Palier ${st.step}</span><span>${money(st.progressValue, b)} / ${money(st.goal, b)}</span></div>${progressBar(st.progress)}` : `<div class="small muted">Palier ${st.step}</div>`}
+    </a>`;
+  }).join('');
+  const open = S.tickets.filter((t) => !isSettled(t.status)).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const alerts = alertsFor();
+  return `
+    <header class="top"><h1>CLIMB</h1><a class="icon-btn push" href="#/settings" aria-label="Réglages">⚙︎</a></header>
+    ${S.bankrolls.length ? `<section class="hero card">
+      <div><span class="lbl">Gains sécurisés (retirés)</span><div class="big pos">${fmtMoney(secured, S.settings.currency)}</div></div>
+      <div class="right"><span class="lbl">Engagé</span><div>${fmtMoney(exposed, S.settings.currency)}</div></div>
+    </section>` : `<section class="card empty">
+      <h2>Bienvenue</h2><p>Crée ta première bankroll pour commencer le suivi.</p>
+      <button class="btn primary" data-act="new-bankroll">Créer une bankroll</button></section>`}
+    ${alerts.length ? `<h3>Alertes</h3><div class="list">${alerts.map((a) => `<div class="alert a-${a.level}">${a.html}</div>`).join('')}</div>` : ''}
+    ${act.length ? `<h3>Bankrolls actives</h3>${cards}` : ''}
+    ${open.length ? `<h3>Tickets en cours</h3><div class="list">${open.map(ticketRow).join('')}</div>` : ''}
+  `;
+};
+
+views.bankrolls = () => {
+  const groups = ['active', 'paused', 'done', 'archived'];
+  const label = { active: 'Actives', paused: 'En pause', done: 'Terminées', archived: 'Archivées' };
+  return `<header class="top"><h1>Bankrolls</h1><button class="btn small primary push" data-act="new-bankroll">＋ Nouvelle</button></header>
+    ${groups.map((g) => {
+      const list = S.bankrolls.filter((b) => b.status === g);
+      if (!list.length) return '';
+      return `<h3>${label[g]}</h3><div class="list">${list.map((b) => {
+        const st = computeBankroll(b, S.transactions, S.tickets);
+        return `<a class="item" href="#/b/${b.id}"><div class="grow"><div class="item-title">${esc(b.name)}</div>
+          <div class="muted small">${b.mode === 'full' ? 'Full Auto' : 'Semi-Auto'} · objectif ${money(b.goal, b)}</div>
+          ${st.goal ? progressBar(st.progress) : ''}</div>
+          <div class="right"><div>${money(st.bookmakerBalance, b)}</div><div class="small pos">${money(st.secured, b)} sécurisé</div></div></a>`;
+      }).join('')}</div>`;
+    }).join('') || '<p class="muted">Aucune bankroll pour l\'instant.</p>'}`;
+};
+
+function chartSVG(b) {
+  const txs = S.transactions.filter((t) => t.bankrollId === b.id).sort((x, y) => x.date.localeCompare(y.date));
+  if (txs.length < 2) return '';
+  let avail = 0; let secured = 0; const open = {};
+  const pts = [];
+  for (const t of txs) {
+    switch (t.type) {
+      case TX.STAKE: avail -= t.amount; open[t.ticketId] = (open[t.ticketId] || 0) + t.amount; break;
+      case TX.SETTLEMENT:
+        avail += t.amount;
+        if (t.reversal) open[t.ticketId] = tk(t.ticketId)?.stake || 0; else open[t.ticketId] = 0;
+        break;
+      case TX.WITHDRAWAL: avail -= t.amount; secured += t.amount; break;
+      case TX.TRANSFER_OUT: avail -= t.amount; break;
+      default: avail += t.amount;
+    }
+    const value = avail + Object.values(open).reduce((a, v) => a + v, 0);
+    pts.push({ value: round2(value), secured: round2(secured) });
+  }
+  const W = 320; const H = 120; const pad = 6;
+  const max = Math.max(1, ...pts.map((p) => Math.max(p.value, p.secured)));
+  const x = (i) => pad + (i * (W - 2 * pad)) / (pts.length - 1);
+  const y = (v) => H - pad - (v / max) * (H - 2 * pad);
+  const line = (k) => pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p[k]).toFixed(1)}`).join(' ');
+  return `<div class="card"><div class="row between small"><span><i class="dot d1"></i>Solde bookmaker</span><span><i class="dot d2"></i>Sécurisé</span></div>
+    <svg viewBox="0 0 ${W} ${H}" class="chart" preserveAspectRatio="none">
+      <path d="${line('value')}" class="l1"/><path d="${line('secured')}" class="l2"/></svg>
+    <div class="row between small muted"><span>${fmtDate(txs[0].date)}</span><span>max ${money(max, b)}</span></div></div>`;
+}
+
+views.bankroll = (id) => {
+  const b = bk(id);
+  if (!b) return '<p>Bankroll introuvable.</p>';
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  const tickets = S.tickets.filter((t) => t.bankrollId === id).sort((a, c) => (c.createdAt || '').localeCompare(a.createdAt || ''));
+  const sug = withdrawalSuggestion(b, st);
+  const txs = S.transactions.filter((t) => t.bankrollId === id).sort((a, c) => c.date.localeCompare(a.date));
+  const txLabel = { deposit: 'Dépôt', stake: 'Mise engagée', settlement: 'Règlement', withdrawal: 'Retrait', transfer_in: 'Transfert reçu', transfer_out: 'Transfert envoyé', correction: 'Correction' };
+  const sign = (t) => ([TX.STAKE, TX.WITHDRAWAL, TX.TRANSFER_OUT].includes(t.type) ? -t.amount : t.amount);
+  return `<header class="top"><a class="icon-btn" href="#/bankrolls">‹</a><h1 class="grow">${esc(b.name)}</h1><button class="icon-btn" data-act="edit-bankroll" data-id="${id}" aria-label="Modifier">✎</button></header>
+    <div class="row gap wrap">${modeChip(b)}<span class="chip">${esc({ active: 'Active', paused: 'En pause', done: 'Terminée', archived: 'Archivée' }[b.status])}</span><span class="chip">Palier ${st.step}</span>${(b.bookmakers || []).map((x) => `<span class="chip">${esc(x)}</span>`).join('')}</div>
+    <section class="card grid2">
+      <div><span class="lbl">Capital disponible</span><b class="big">${money(st.available, b)}</b></div>
+      <div><span class="lbl">Mises engagées</span><b>${money(st.exposed, b)}</b></div>
+      <div><span class="lbl">Gains sécurisés</span><b class="pos">${money(st.secured, b)}</b></div>
+      <div><span class="lbl">Bénéfice net réel</span><b class="${st.netProfit >= 0 ? 'pos' : 'neg'}">${money(st.netProfit, b)}</b></div>
+      <div><span class="lbl">Retours potentiels <em>(non acquis)</em></span><b class="muted">${money(st.potentialReturns, b)}</b></div>
+      <div><span class="lbl">Argent investi</span><b>${money(st.netInvested, b)}</b></div>
+    </section>
+    ${st.goal ? `<section class="card"><div class="row between"><span class="lbl">Objectif (${b.goalBasis === 'withdrawn_profit' ? 'bénéfice retiré' : 'sommes retirées'})</span><span>${money(st.progressValue, b)} / ${money(st.goal, b)}</span></div>${progressBar(st.progress)}</section>` : ''}
+    ${sug ? `<section class="card alert a-green"><b>Seuil de retrait atteint.</b> Retrait suggéré : ${money(sug.amount, b)} → disponible ${money(sug.availableAfter, b)}, sécurisé ${money(sug.securedAfter, b)}.<div class="row gap mt"><button class="btn small primary" data-act="withdraw" data-id="${id}" data-amount="${sug.amount}">Enregistrer un retrait</button></div></section>` : ''}
+    <div class="actions">
+      <a class="btn primary" href="#/scan?b=${id}">Scanner un ticket</a>
+      <button class="btn" data-act="withdraw" data-id="${id}">Retrait</button>
+      <button class="btn" data-act="deposit" data-id="${id}">Dépôt</button>
+      <button class="btn" data-act="transfer" data-id="${id}">Transfert</button>
+      <button class="btn" data-act="simulate" data-id="${id}">Simuler une mise</button>
+      <button class="btn" data-act="correction" data-id="${id}">Correction</button>
+    </div>
+    ${chartSVG(b)}
+    <h3>Tickets</h3><div class="list">${tickets.map(ticketRow).join('') || '<p class="muted">Aucun ticket.</p>'}</div>
+    <h3>Journal des transactions</h3><div class="list">${txs.map((t) => `<div class="item small"><div class="grow">${esc(txLabel[t.type])}${t.reversal ? ' (annulation)' : ''}${t.note ? ` — <span class="muted">${esc(t.note)}</span>` : ''}<div class="muted">${fmtDateTime(t.date)}</div></div><div class="${sign(t) >= 0 ? 'pos' : 'neg'}">${sign(t) >= 0 ? '+' : ''}${money(sign(t), b)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div>`;
+};
+
+views.scan = (params) => {
+  if (draft) return reviewView();
+  return `<header class="top"><h1>Scanner un ticket</h1></header>
+    <p class="muted">Fais une capture d'écran de ton ticket dans l'appli du bookmaker, puis importe-la ici. La lecture se fait sur ton téléphone : l'image n'est envoyée nulle part.</p>
+    <div class="scan-grid">
+      <label class="btn primary big-btn"><input type="file" accept="image/*" multiple hidden data-input="pick">🖼️ Importer des captures</label>
+      <button class="btn big-btn" data-act="paste">📋 Coller une capture</button>
+      <label class="btn big-btn"><input type="file" accept="image/*" capture="environment" hidden data-input="pick">📷 Prendre une photo</label>
+      <button class="btn big-btn ghost" data-act="manual">✍️ Saisie manuelle</button>
+    </div>
+    <div id="scan-status" class="muted"></div>
+    <details class="card"><summary>Astuce iPhone : le plus rapide</summary>
+      <p>Après la capture, touche la vignette en bas à gauche → <b>Partager</b> → <b>Copier</b>, puis ouvre CLIMB et touche <b>Coller une capture</b>. (iOS ne permet pas encore aux applis web d'apparaître dans la feuille de partage ; sur Android, CLIMB y apparaît une fois installée.)</p></details>
+    ${params.get('b') ? `<p class="small muted">Bankroll présélectionnée : ${esc(bk(params.get('b'))?.name || '')}</p>` : ''}`;
+};
+
+function fieldCls(conf, k) {
+  return conf?.[k] === 'low' ? 'uncertain' : conf?.[k] === 'missing' ? 'missing' : '';
+}
+
+function reviewView() {
+  const d = draft;
+  const act = activeBankrolls();
+  const c = d.confidence || {};
+  const headline = d.fromScan
+    ? (d.kind === 'ticket' ? 'Un ticket de pari a été détecté. Veux-tu l\'ajouter à une montante ?' : 'Vérifie les informations avant l\'enregistrement.')
+    : 'Nouveau ticket (saisie manuelle)';
+  const uncertain = Object.entries(c).filter(([, v]) => v !== 'high').length;
+  return `<header class="top"><button class="icon-btn" data-act="cancel-draft">✕</button><h1 class="grow">Confirmer le ticket</h1>${scanQueue.length ? `<span class="chip">+${scanQueue.length} en attente</span>` : ''}</header>
+    <p><b>${esc(headline)}</b></p>
+    ${d.fromScan && uncertain ? `<p class="small"><span class="legend uncertain">à vérifier</span> <span class="legend missing">non trouvé</span> Les champs surlignés doivent être contrôlés.</p>` : ''}
+    ${(d.notes || []).map((n) => `<div class="alert a-orange">${esc(n)}</div>`).join('')}
+    ${d.imageId || d.previewUrl ? `<div class="shot small"><img ${d.previewUrl ? `src="${d.previewUrl}"` : `data-img="${d.imageId}"`} alt="Capture du ticket"></div>` : ''}
+    <form id="ticket-form" class="form" autocomplete="off">
+      <label>Bankroll
+        <select name="bankrollId" required>
+          ${act.length > 1 && !d.bankrollId ? '<option value="" selected disabled>— Choisir une bankroll —</option>' : ''}
+          ${act.map((b) => `<option value="${b.id}" ${d.bankrollId === b.id || (act.length === 1 && !d.bankrollId) ? 'selected' : ''}>${esc(b.name)} (${money(computeBankroll(b, S.transactions, S.tickets).available, b)} dispo)</option>`).join('')}
+          <option value="none" ${d.bankrollId === 'none' ? 'selected' : ''}>Sans montante — garder dans l'historique</option>
+        </select></label>
+      <div class="grid2">
+        <label class="${fieldCls(c, 'bookmaker')}">Bookmaker<input name="bookmaker" value="${esc(d.bookmaker)}" list="bk-list"></label>
+        <label class="${fieldCls(c, 'sport')}">Sport<input name="sport" value="${esc(d.sport)}"></label>
+        <label class="${fieldCls(c, 'stake')}">Mise<input name="stake" inputmode="decimal" value="${d.stake || ''}" required></label>
+        <label class="${fieldCls(c, 'totalOdds')}">Cote totale<input name="totalOdds" inputmode="decimal" value="${d.totalOdds || ''}"></label>
+        <label class="${fieldCls(c, 'potentialReturn')}">Retour potentiel<input name="potentialReturn" inputmode="decimal" value="${d.potentialReturn || ''}"></label>
+        <label class="${fieldCls(c, 'ref')}">Référence<input name="ref" value="${esc(d.ref)}"></label>
+        <label class="${fieldCls(c, 'eventDate')}">Date de l'événement<input type="datetime-local" name="eventDate" value="${esc((d.eventDate || '').slice(0, 16).length === 10 ? `${d.eventDate}T00:00` : (d.eventDate || '').slice(0, 16))}"></label>
+        <label>Compétition<input name="competition" value="${esc(d.competition)}"></label>
+      </div>
+      <datalist id="bk-list">${[...new Set(S.bankrolls.flatMap((b) => b.bookmakers || []).concat(['Winamax', 'Betclic', 'Unibet', 'Parions Sport', 'PMU', 'Mise-o-jeu', 'Bet365']))].map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
+      <h3>Sélections</h3>
+      <div id="sels">${(d.selections.length ? d.selections : [{ event: '', pick: '', market: '', odds: '' }]).map(selRow).join('')}</div>
+      <button type="button" class="btn small ghost" data-act="add-sel">＋ Ajouter une sélection</button>
+      <div id="risk" class="card"></div>
+      <div class="sticky-actions">
+        <button type="button" class="btn ghost" data-act="ignore-draft">Ignorer</button>
+        <button type="submit" class="btn primary grow">Ajouter le ticket</button>
+      </div>
+    </form>`;
+}
+
+const selRow = (s) => `<div class="sel card">
+  <input name="sel_event" placeholder="Événement (Équipe A - Équipe B)" value="${esc(s.event)}">
+  <div class="row gap"><input name="sel_market" placeholder="Marché" value="${esc(s.market)}" class="grow"><input name="sel_pick" placeholder="Sélection" value="${esc(s.pick)}" class="grow"><input name="sel_odds" placeholder="Cote" inputmode="decimal" value="${s.odds || ''}" class="w70"></div>
+  <button type="button" class="link small" data-act="del-sel">Retirer</button></div>`;
+
+function readTicketForm(form) {
+  const f = new FormData(form);
+  const ev = f.getAll('sel_event'); const mk = f.getAll('sel_market'); const pk = f.getAll('sel_pick'); const od = f.getAll('sel_odds');
+  const selections = ev.map((e, i) => ({ event: e.trim(), market: mk[i].trim(), pick: pk[i].trim(), odds: num(od[i]), status: 'pending' }))
+    .filter((s) => s.event || s.pick || s.odds);
+  return {
+    bankrollId: f.get('bankrollId') || '',
+    bookmaker: f.get('bookmaker').trim(), sport: f.get('sport').trim(), competition: f.get('competition').trim(),
+    stake: round2(num(f.get('stake'))), totalOdds: round2(num(f.get('totalOdds'))), potentialReturn: round2(num(f.get('potentialReturn'))),
+    ref: f.get('ref').trim(), eventDate: f.get('eventDate') || '', selections,
+  };
+}
+
+function updateRisk() {
+  const form = $('#ticket-form'); const box = $('#risk');
+  if (!form || !box) return;
+  const v = readTicketForm(form);
+  const b = bk(v.bankrollId);
+  const odds = v.totalOdds || totalOdds(v);
+  const ret = v.potentialReturn || round2(v.stake * odds);
+  if (!b) { box.innerHTML = '<span class="muted small">Choisis une bankroll pour voir l\'analyse d\'exposition.</span>'; return; }
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  const complete = v.stake > 0 && odds > 1;
+  const sig = riskSignal(b, st, v.stake, { dataComplete: complete });
+  const p = impliedProbability(odds);
+  box.innerHTML = `<div class="row between"><b>Analyse</b>${signalChip(sig)}</div>
+    <p class="small">${esc(sig.reason)}</p>
+    ${complete ? `<div class="grid2 small">
+      <div><span class="lbl">Part du capital</span>${st.available + st.exposed > 0 ? Math.round((v.stake / (st.available + st.exposed)) * 100) : 100} %</div>
+      <div><span class="lbl">Probabilité implicite</span>${Math.round(p * 100)} % <span class="muted">(marge incluse)</span></div>
+      <div><span class="lbl">Si gagné</span>${money(st.available - v.stake + ret, b)} dispo</div>
+      <div><span class="lbl">Si perdu</span>${money(st.available - v.stake, b)} dispo</div>
+      <div><span class="lbl">Si remboursé</span>${money(st.available, b)} dispo</div>
+    </div><p class="small muted">Une cote basse n'est jamais « sûre ».</p>` : ''}`;
+}
+
+async function saveDraft(form) {
+  const v = readTicketForm(form);
+  if (!v.bankrollId) { toast('Choisis une bankroll (ou « Sans montante »).'); return; }
+  if (!(v.stake > 0)) { toast('Indique la mise.'); return; }
+  const bankrollId = v.bankrollId === 'none' ? null : v.bankrollId;
+  const b = bk(bankrollId);
+  const ticket = {
+    id: draft.editId || uid('tk'), bankrollId, bookmaker: v.bookmaker, sport: v.sport, competition: v.competition,
+    ref: v.ref, eventDate: v.eventDate, selections: v.selections, stake: v.stake,
+    totalOdds: v.totalOdds || totalOdds(v), potentialReturn: v.potentialReturn || 0,
+    type: v.selections.length > 1 ? 'combo' : 'single', currency: cur(b),
+    imageId: draft.imageId || null, imageHash: draft.imageHash || null,
+    ocrText: draft.ocrText || '', confidence: draft.confidence || {},
+    status: draft.status || TICKET_STATUS.PENDING, createdAt: draft.createdAt || new Date().toISOString(),
+    settledAt: draft.settledAt || null,
+  };
+  ticket.potentialReturn = potentialReturn(ticket);
+
+  if (draft.editId) {
+    const old = tk(draft.editId);
+    if (old.bankrollId !== ticket.bankrollId && S.transactions.some((t) => t.ticketId === old.id)) {
+      toast('Pour changer de bankroll, supprime puis réimporte le ticket.'); return;
+    }
+    const txs = ticket.bankrollId ? restakeTxs(ticket, ticket.stake, S.transactions) : [];
+    // Ticket déjà réglé (hors cash-out) : on recalcule son règlement avec les nouvelles valeurs.
+    if (isSettled(ticket.status) && ticket.status !== TICKET_STATUS.CASHOUT &&
+      settlementAmount(ticket, ticket.status) !== old.settledReturn) {
+      if (ticket.bankrollId) txs.push(...settleTicketTxs(ticket, ticket.status, S.transactions));
+      ticket.settledReturn = settlementAmount(ticket, ticket.status);
+    }
+    Object.assign(old, ticket);
+    await commit(txs, 'ticket_modifié', { ticketId: ticket.id, bankrollId: ticket.bankrollId, summary: `${ticketTitle(ticket)} — mise ${ticket.stake}, cote ${ticket.totalOdds}` });
+    draft = null; toast('Ticket corrigé.'); location.hash = `#/t/${ticket.id}`; return;
+  }
+
+  const dup = findDuplicate(ticket, S.tickets);
+  if (dup) {
+    const go = await confirmSheet({
+      title: 'Doublon probable',
+      body: `<p>${esc(dup.reason)} : <b>${esc(ticketTitle(dup.ticket))}</b> (${fmtDate(dup.ticket.createdAt)}).</p><p>Créer quand même un second ticket ?</p>`,
+      ok: 'Créer quand même', cancel: 'Ne pas créer',
+    });
+    if (!go) return;
+  }
+
+  if (b && b.mode === 'semi') {
+    const st = computeBankroll(b, S.transactions, S.tickets);
+    const ok = await confirmSheet({
+      title: 'Valider la mise',
+      body: `<p>${esc(b.name)} : mise de <b>${money(ticket.stake, b)}</b>.</p><p>Disponible : ${money(st.available, b)} → <b>${money(st.available - ticket.stake, b)}</b><br>Engagé : ${money(st.exposed, b)} → ${money(st.exposed + ticket.stake, b)}</p>`,
+      ok: 'Valider',
+    });
+    if (!ok) return;
+  }
+
+  S.tickets.push(ticket);
+  const txs = b ? [makeTx(b.id, TX.STAKE, ticket.stake, { ticketId: ticket.id })] : [];
+  await commit(txs, 'ticket_ajouté', { ticketId: ticket.id, bankrollId: ticket.bankrollId, summary: `${ticketTitle(ticket)} — mise ${ticket.stake}, cote ${ticket.totalOdds}` });
+  toast(b ? `Ticket enregistré dans ${b.name}.` : 'Ticket gardé dans l\'historique (sans montante).');
+  draft = null;
+  if (scanQueue.length) { render(); nextInQueue(); } else location.hash = `#/t/${ticket.id}`;
+}
+
+views.ticket = (id) => {
+  const t = tk(id);
+  if (!t) return '<p>Ticket introuvable.</p>';
+  const b = bk(t.bankrollId);
+  const logs = S.audit.filter((a) => a.ticketId === id).reverse();
+  const st = b ? computeBankroll(b, S.transactions, S.tickets) : null;
+  const sig = b && !isSettled(t.status) ? riskSignal(b, { ...st, available: st.available + t.stake, exposed: st.exposed - t.stake }, t.stake, { dataComplete: totalOdds(t) > 1 }) : null;
+  return `<header class="top"><a class="icon-btn" href="javascript:history.back()">‹</a><h1 class="grow">${esc(ticketTitle(t))}</h1><button class="icon-btn" data-act="edit-ticket" data-id="${id}" aria-label="Modifier">✎</button></header>
+    <div class="row gap wrap">${statusChip(t.status)}<span class="chip">${esc(b ? b.name : 'Hors montante')}</span>${t.bookmaker ? `<span class="chip">${esc(t.bookmaker)}</span>` : ''}${t.sport ? `<span class="chip">${esc(t.sport)}</span>` : ''}${sig ? signalChip(sig) : ''}</div>
+    <section class="card grid2">
+      <div><span class="lbl">Mise</span><b>${money(t.stake, b)}</b></div>
+      <div><span class="lbl">Cote totale</span><b>${totalOdds(t) || '—'}</b></div>
+      <div><span class="lbl">Retour potentiel</span><b>${money(potentialReturn(t), b)}</b></div>
+      <div><span class="lbl">${isSettled(t.status) ? 'Retour réel' : 'Événement'}</span><b>${isSettled(t.status) ? money(t.settledReturn, b) : esc(fmtDateTime(t.eventDate) || '—')}</b></div>
+      ${t.ref ? `<div><span class="lbl">Référence</span>${esc(t.ref)}</div>` : ''}
+      ${t.competition ? `<div><span class="lbl">Compétition</span>${esc(t.competition)}</div>` : ''}
+    </section>
+    ${(t.selections || []).length ? `<h3>Sélections</h3><div class="list">${t.selections.map((s) => `<div class="item"><div class="grow"><div class="item-title">${esc(s.event || '—')}</div><div class="muted small">${esc([s.market, s.pick].filter(Boolean).join(' · '))}</div></div><div>${s.odds || ''}</div></div>`).join('')}</div>` : ''}
+    <h3>Résultat</h3>
+    <p class="small muted">Indique le statut affiché par ${esc(t.bookmaker || 'le bookmaker')}. Si tu n'es pas sûr, choisis « À vérifier » : rien ne sera compté.</p>
+    <div class="settle">
+      <button class="btn ${t.status === 'won' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="won">Gagné</button>
+      <button class="btn ${t.status === 'lost' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="lost">Perdu</button>
+      <button class="btn ${t.status === 'void' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="void">Remboursé</button>
+      <button class="btn ${t.status === 'cashout' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="cashout">Cash-out</button>
+      <button class="btn ${t.status === 'review' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="review">À vérifier</button>
+      <button class="btn ${t.status === 'pending' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="pending">En cours</button>
+    </div>
+    ${t.imageId ? `<h3>Capture d'origine</h3><div class="shot"><img data-img="${t.imageId}" alt="Capture"></div>` : ''}
+    <h3>Historique</h3><div class="list">${logs.map((l) => `<div class="item small"><div class="grow">${esc(l.action.replace(/_/g, ' '))}${l.summary ? ` — ${esc(l.summary)}` : ''}</div><div class="muted">${fmtDateTime(l.date)}</div></div>`).join('')}</div>
+    <button class="btn danger ghost mt" data-act="delete-ticket" data-id="${id}">Supprimer ce ticket</button>`;
+};
+
+let histFilter = { b: '', bm: '', sport: '', status: '', from: '', to: '', tab: 'tickets' };
+views.history = () => {
+  const f = histFilter;
+  const list = S.tickets.filter((t) => (!f.b || (f.b === 'none' ? !t.bankrollId : t.bankrollId === f.b)) && (!f.bm || t.bookmaker === f.bm) &&
+    (!f.sport || t.sport === f.sport) && (!f.status || t.status === f.status) &&
+    (!f.from || (t.createdAt || '') >= f.from) && (!f.to || (t.createdAt || '').slice(0, 10) <= f.to))
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const opts = (arr, sel) => arr.map(([v, l]) => `<option value="${esc(v)}" ${sel === v ? 'selected' : ''}>${esc(l)}</option>`).join('');
+  const bms = [...new Set(S.tickets.map((t) => t.bookmaker).filter(Boolean))];
+  const sports = [...new Set(S.tickets.map((t) => t.sport).filter(Boolean))];
+  const staked = round2(list.reduce((a, t) => a + t.stake, 0));
+  const returned = round2(list.filter((t) => isSettled(t.status)).reduce((a, t) => a + (t.settledReturn || 0), 0));
+  const settledStake = round2(list.filter((t) => isSettled(t.status)).reduce((a, t) => a + t.stake, 0));
+  return `<header class="top"><h1>Historique</h1></header>
+    <div class="tabs"><button class="${f.tab === 'tickets' ? 'on' : ''}" data-act="hist-tab" data-tab="tickets">Tickets</button><button class="${f.tab === 'audit' ? 'on' : ''}" data-act="hist-tab" data-tab="audit">Journal des modifications</button></div>
+    ${f.tab === 'audit' ? `<div class="list">${S.audit.slice().reverse().map((l) => `<div class="item small"><div class="grow">${esc(l.action.replace(/_/g, ' '))}${l.summary ? ` — ${esc(l.summary)}` : ''}${l.bankrollId ? ` <span class="muted">(${esc(bk(l.bankrollId)?.name || '')})</span>` : ''}</div><div class="muted">${fmtDateTime(l.date)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div>` : `
+    <form id="hist-form" class="filters">
+      <select name="b"><option value="">Toutes bankrolls</option>${opts(S.bankrolls.map((b) => [b.id, b.name]).concat([['none', 'Hors montante']]), f.b)}</select>
+      <select name="bm"><option value="">Tous bookmakers</option>${opts(bms.map((x) => [x, x]), f.bm)}</select>
+      <select name="sport"><option value="">Tous sports</option>${opts(sports.map((x) => [x, x]), f.sport)}</select>
+      <select name="status"><option value="">Tous statuts</option>${opts(Object.entries(STATUS_LABEL), f.status)}</select>
+      <input type="date" name="from" value="${f.from}" aria-label="Du"><input type="date" name="to" value="${f.to}" aria-label="Au">
+    </form>
+    <div class="card grid3 small"><div><span class="lbl">Tickets</span>${list.length}</div><div><span class="lbl">Misé</span>${fmtMoney(staked, S.settings.currency)}</div><div><span class="lbl">Résultat réglé</span><span class="${returned - settledStake >= 0 ? 'pos' : 'neg'}">${fmtMoney(returned - settledStake, S.settings.currency)}</span></div></div>
+    <div class="list">${list.map(ticketRow).join('') || '<p class="muted">Aucun ticket.</p>'}</div>`}`;
+};
+
+views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a><h1>Réglages</h1></header>
+  <section class="card"><h3>Sauvegarde</h3>
+    <p class="small muted">Tes données sont uniquement sur ce téléphone. Exporte régulièrement une sauvegarde (Fichiers / iCloud Drive).</p>
+    <div class="row gap wrap"><button class="btn primary" data-act="export">Exporter (avec captures)</button><button class="btn" data-act="export-light">Exporter (sans captures)</button>
+    <label class="btn">Importer une sauvegarde<input type="file" accept="application/json,.json" hidden data-input="import"></label></div>
+    <p class="small muted" id="persist-status"></p></section>
+  <section class="card"><h3>Devise par défaut</h3>
+    <select data-input="currency"><option value="€" ${S.settings.currency === '€' ? 'selected' : ''}>Euro (€)</option><option value="$" ${S.settings.currency === '$' ? 'selected' : ''}>Dollar ($)</option></select></section>
+  <section class="card"><h3>Installer sur l'écran d'accueil</h3>
+    <p class="small">iPhone : dans Safari, touche <b>Partager</b> → <b>Sur l'écran d'accueil</b>. CLIMB s'ouvre ensuite en plein écran, comme une appli, et fonctionne hors ligne.</p></section>
+  <section class="card"><h3>Ce que fait (et ne fait pas) cette version</h3>
+    <ul class="small">
+      <li>CLIMB ne place jamais de pari et ne fait jamais de retrait à ta place.</li>
+      <li>Lecture des captures sur l'appareil : vérifie toujours les champs surlignés.</li>
+      <li>Pas encore de suivi automatique des scores ni de notifications push (il faut un serveur et une API sportive : prochaine étape). En attendant, tu indiques le résultat affiché par le bookmaker.</li>
+      <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
+    </ul></section>
+  <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
+  <p class="small muted center">CLIMB v1 · usage personnel</p>`;
+
+// ---------------- Formulaires bankroll & mouvements ----------------
+function bankrollForm(b) {
+  const r = b?.rules || {};
+  const isNew = !b;
+  openSheet(`<h2>${isNew ? 'Nouvelle bankroll' : 'Modifier la bankroll'}</h2>
+    <form id="b-form" class="form">
+      <label>Nom<input name="name" required value="${esc(b?.name || '')}" placeholder="Bankroll Noël"></label>
+      <div class="grid2">
+        ${isNew ? '<label>Capital initial<input name="initial" inputmode="decimal" required placeholder="10"></label>' : ''}
+        <label>Objectif<input name="goal" inputmode="decimal" value="${b?.goal || ''}" placeholder="2000"></label>
+        <label>Devise<select name="currency"><option value="€" ${cur(b) === '€' ? 'selected' : ''}>€</option><option value="$" ${cur(b) === '$' ? 'selected' : ''}>$</option></select></label>
+        <label>Objectif calculé sur<select name="goalBasis"><option value="withdrawn">Sommes retirées</option><option value="withdrawn_profit" ${b?.goalBasis === 'withdrawn_profit' ? 'selected' : ''}>Retiré − argent investi</option></select></label>
+        <label>Mode<select name="mode"><option value="full" ${b?.mode === 'full' ? 'selected' : ''}>Full Auto</option><option value="semi" ${b?.mode === 'semi' ? 'selected' : ''}>Semi-Auto</option></select></label>
+        <label>État<select name="status">${[['active', 'Active'], ['paused', 'En pause'], ['done', 'Terminée'], ['archived', 'Archivée']].map(([v, l]) => `<option value="${v}" ${b?.status === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        <label>Date de départ<input type="date" name="startDate" value="${b?.startDate || today()}"></label>
+        <label>Échéance (facultatif)<input type="date" name="dueDate" value="${b?.dueDate || ''}"></label>
+      </div>
+      <label>Bookmakers (séparés par des virgules)<input name="bookmakers" value="${esc((b?.bookmakers || []).join(', '))}" placeholder="Winamax, Betclic"></label>
+      <details ${isNew ? '' : 'open'}><summary>Limites et règles de retrait</summary>
+        <div class="grid2">
+          <label>Mise max (% du capital)<input name="maxStakePct" inputmode="decimal" value="${r.maxStakePct ?? 100}"></label>
+          <label>Exposition max (%)<input name="maxExposurePct" inputmode="decimal" value="${r.maxExposurePct ?? 100}"></label>
+          <label>Seuil de retrait<input name="withdrawThreshold" inputmode="decimal" value="${r.withdrawThreshold || ''}" placeholder="ex. 200"></label>
+          <label>Montant suggéré<input name="withdrawAmount" inputmode="decimal" value="${r.withdrawAmount || ''}" placeholder="ex. 100"></label>
+          <label>ou % du disponible<input name="withdrawPct" inputmode="decimal" value="${r.withdrawPct || ''}" placeholder="ex. 50"></label>
+        </div>
+        <p class="small muted">Full Auto : les règlements s'appliquent dès que tu indiques le résultat. Semi-Auto : chaque changement financier affiche une simulation à valider.</p>
+      </details>
+      <div class="row gap"><button type="button" class="btn ghost grow" data-act="close-sheet">Annuler</button><button class="btn primary grow">${isNew ? 'Créer' : 'Enregistrer'}</button></div>
+    </form>`, (el) => {
+    el.querySelector('#b-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = new FormData(e.target);
+      const data = {
+        name: f.get('name').trim(), goal: round2(num(f.get('goal'))), currency: f.get('currency'), goalBasis: f.get('goalBasis'),
+        mode: f.get('mode'), status: f.get('status'), startDate: f.get('startDate'), dueDate: f.get('dueDate'),
+        bookmakers: f.get('bookmakers').split(',').map((s) => s.trim()).filter(Boolean),
+        rules: {
+          maxStakePct: num(f.get('maxStakePct')) || 100, maxExposurePct: num(f.get('maxExposurePct')) || 100,
+          withdrawThreshold: num(f.get('withdrawThreshold')), withdrawAmount: num(f.get('withdrawAmount')), withdrawPct: num(f.get('withdrawPct')),
+        },
+      };
+      if (isNew) {
+        const initial = round2(num(f.get('initial')));
+        if (!(initial > 0)) { toast('Capital initial requis.'); return; }
+        const nb = { id: uid('br'), initialCapital: initial, createdAt: new Date().toISOString(), ...data };
+        S.bankrolls.push(nb);
+        await commit([makeTx(nb.id, TX.DEPOSIT, initial, { note: 'Capital initial' })], 'bankroll_créée', { bankrollId: nb.id, summary: `${nb.name} — ${initial} → ${nb.goal}` });
+        closeSheet(); location.hash = `#/b/${nb.id}`;
+      } else {
+        Object.assign(b, data);
+        log('bankroll_modifiée', { bankrollId: b.id, summary: b.name });
+        await persist(); closeSheet(); render();
+      }
+    });
+  });
+}
+
+function moneySheet({ title, b, fields = '', confirmLabel, onPreview, onSubmit, prefill = '' }) {
+  openSheet(`<h2>${esc(title)}</h2><form id="m-form" class="form">
+    <label>Montant<input name="amount" inputmode="decimal" required value="${prefill}" autofocus></label>${fields}
+    <div id="m-prev" class="card small"></div>
+    <div class="row gap"><button type="button" class="btn ghost grow" data-act="close-sheet">Annuler</button><button class="btn primary grow">${esc(confirmLabel)}</button></div></form>`, (el) => {
+    const form = el.querySelector('#m-form');
+    const upd = () => { el.querySelector('#m-prev').innerHTML = onPreview(new FormData(form)); };
+    form.addEventListener('input', upd); upd();
+    form.addEventListener('submit', async (e) => { e.preventDefault(); if (await onSubmit(new FormData(form))) { closeSheet(); render(); } });
+  });
+}
+
+function withdrawSheet(b, prefill) {
+  moneySheet({
+    title: `Retrait — ${b.name}`, b, prefill, confirmLabel: 'Enregistrer le retrait',
+    fields: '<label class="check"><input type="checkbox" name="done" required> J\'ai réellement effectué ce retrait chez le bookmaker</label>',
+    onPreview: (f) => {
+      const st = computeBankroll(b, S.transactions, S.tickets);
+      const sim = simulateWithdrawal(b, st, num(f.get('amount')));
+      return `<div>Disponible : ${money(sim.availableBefore, b)} → <b>${money(sim.availableAfter, b)}</b></div>
+        <div>Sécurisé : ${money(sim.securedBefore, b)} → <b class="pos">${money(sim.securedAfter, b)}</b></div>
+        <div>Toujours engagé : ${money(sim.exposedAfter, b)}</div>
+        ${st.goal ? `<div>Objectif : ${Math.round(sim.progressAfter * 100)} %</div>` : ''}
+        <div class="muted">Un retrait n'est pas un gain : il déplace l'argent du bookmaker vers tes gains sécurisés.</div>
+        ${!sim.valid && num(f.get('amount')) ? '<div class="neg">Montant supérieur au disponible.</div>' : ''}`;
+    },
+    onSubmit: async (f) => {
+      const a = round2(num(f.get('amount')));
+      const st = computeBankroll(b, S.transactions, S.tickets);
+      if (!simulateWithdrawal(b, st, a).valid) { toast('Montant invalide.'); return false; }
+      await commit([makeTx(b.id, TX.WITHDRAWAL, a)], 'retrait_confirmé', { bankrollId: b.id, summary: `${a}` });
+      toast(`Retrait de ${money(a, b)} enregistré. Gains sécurisés mis à jour.`); return true;
+    },
+  });
+}
+
+function depositSheet(b) {
+  moneySheet({
+    title: `Dépôt — ${b.name}`, b, confirmLabel: 'Enregistrer le dépôt',
+    fields: '<label>Note<input name="note" placeholder="Recharge"></label>',
+    onPreview: () => '<span class="muted">Un dépôt est de l\'argent frais : il augmente l\'argent investi, jamais les gains.</span>',
+    onSubmit: async (f) => {
+      const a = round2(num(f.get('amount'))); if (!(a > 0)) return false;
+      await commit([makeTx(b.id, TX.DEPOSIT, a, { note: f.get('note') })], 'dépôt', { bankrollId: b.id, summary: `${a}` });
+      toast('Dépôt enregistré.'); return true;
+    },
+  });
+}
+
+function transferSheet(b) {
+  const others = S.bankrolls.filter((x) => x.id !== b.id && x.status !== 'archived');
+  if (!others.length) { toast('Crée une autre bankroll pour faire un transfert.'); return; }
+  moneySheet({
+    title: `Transfert depuis ${b.name}`, b, confirmLabel: 'Transférer',
+    fields: `<label>Vers<select name="to">${others.map((o) => `<option value="${o.id}">${esc(o.name)}</option>`).join('')}</select></label><label>Note<input name="note"></label>`,
+    onPreview: (f) => {
+      const st = computeBankroll(b, S.transactions, S.tickets);
+      return `<div>Disponible ${esc(b.name)} : ${money(st.available, b)} → ${money(st.available - num(f.get('amount')), b)}</div><div class="muted">Enregistré comme transfert : ni gain, ni dépôt.</div>`;
+    },
+    onSubmit: async (f) => {
+      const a = round2(num(f.get('amount')));
+      const st = computeBankroll(b, S.transactions, S.tickets);
+      if (!(a > 0) || a > st.available) { toast('Montant invalide.'); return false; }
+      await commit(makeTransfer(b.id, f.get('to'), a, f.get('note')), 'transfert', { bankrollId: b.id, summary: `${a} → ${bk(f.get('to')).name}` });
+      toast('Transfert enregistré.'); return true;
+    },
+  });
+}
+
+function correctionSheet(b) {
+  moneySheet({
+    title: `Correction — ${b.name}`, b, confirmLabel: 'Enregistrer la correction',
+    fields: '<label>Raison (obligatoire)<input name="note" required placeholder="Écart avec le solde bookmaker"></label>',
+    onPreview: (f) => {
+      const st = computeBankroll(b, S.transactions, S.tickets);
+      return `<div>Montant signé : + ajoute, − retire.</div><div>Disponible : ${money(st.available, b)} → <b>${money(st.available + num(f.get('amount')), b)}</b></div>`;
+    },
+    onSubmit: async (f) => {
+      const a = round2(num(f.get('amount'))); if (!a) return false;
+      await commit([makeTx(b.id, TX.CORRECTION, a, { note: f.get('note') })], 'correction', { bankrollId: b.id, summary: `${a} — ${f.get('note')}` });
+      toast('Correction enregistrée dans le journal.'); return true;
+    },
+  });
+}
+
+function simulateSheet(b) {
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  openSheet(`<h2>Simuler une mise — ${esc(b.name)}</h2><form class="form" id="sim">
+    <div class="grid2"><label>Mise<input name="stake" inputmode="decimal" value="${st.available}"></label><label>Cote<input name="odds" inputmode="decimal" placeholder="1.50"></label></div>
+    <div id="sim-out" class="card small"></div><p class="small muted">Simulation uniquement : rien n'est enregistré.</p>
+    <button type="button" class="btn ghost" data-act="close-sheet">Fermer</button></form>`, (el) => {
+    const f = el.querySelector('#sim');
+    const upd = () => {
+      const s = num(f.stake.value); const o = num(f.odds.value);
+      const sig = riskSignal(b, st, s, { dataComplete: o > 1 });
+      el.querySelector('#sim-out').innerHTML = `<div class="row between"><b>Signal</b>${signalChip(sig)}</div><p>${esc(sig.reason)}</p>
+        ${o > 1 ? `<div>Si gagné : ${money(st.available - s + s * o, b)} dispo (+${money(s * o - s, b)})</div><div>Si perdu : ${money(st.available - s, b)} dispo</div><div>Probabilité implicite : ${Math.round(100 / o)} % (marge du bookmaker incluse)</div>` : ''}`;
+    };
+    f.addEventListener('input', upd); upd();
+  });
+}
+
+async function settle(id, status) {
+  const t = tk(id); const b = bk(t.bankrollId);
+  if (t.status === status) return;
+  let cash;
+  if (status === TICKET_STATUS.CASHOUT) {
+    const v = prompt('Montant encaissé (cash-out) :', '');
+    if (v === null) return; cash = num(v);
+    if (!(cash >= 0)) { toast('Montant invalide.'); return; }
+  }
+  const newReturn = settlementAmount(t, status, cash);
+  if (b && b.mode === 'semi') {
+    const st = computeBankroll(b, S.transactions, S.tickets);
+    const prevRet = isSettled(t.status) ? (t.settledReturn || 0) : 0;
+    const delta = (newReturn ?? 0) - prevRet;
+    const ok = await confirmSheet({
+      title: `Marquer « ${STATUS_LABEL[status]} »`,
+      body: `<p>${esc(ticketTitle(t))}</p><p>Disponible : ${money(st.available, b)} → <b>${money(st.available + delta, b)}</b></p>${newReturn === null ? '<p class="muted">Aucun montant ne sera compté tant que le résultat n\'est pas confirmé.</p>' : ''}`,
+    });
+    if (!ok) return;
+  }
+  const txs = b ? settleTicketTxs(t, status, S.transactions, cash) : [];
+  const prev = t.status;
+  t.status = status;
+  t.settledReturn = newReturn ?? 0;
+  t.settledAt = isSettled(status) ? new Date().toISOString() : null;
+  await commit(txs, 'règlement', { ticketId: id, bankrollId: t.bankrollId, summary: `${STATUS_LABEL[prev]} → ${STATUS_LABEL[status]}${newReturn !== null ? ` (retour ${newReturn})` : ''}` });
+  if (status === 'won') toast(`Ticket réglé : GAGNÉ. Mise : ${money(t.stake, b)}. Retour : ${money(newReturn, b)}.${b ? ' Bankroll mise à jour.' : ''}`, 5000);
+  else if (status === 'lost') toast(`Ticket réglé : PERDU. Mise perdue : ${money(t.stake, b)}.${b ? ' Capital restant recalculé.' : ''}`, 5000);
+  else if (status === 'void') toast('Ticket remboursé : mise rendue.');
+  else if (status === 'review') toast('Marqué « À vérifier » : rien n\'est compté.');
+  else toast(`Statut : ${STATUS_LABEL[status]}.`);
+  render();
+  if (b && status === 'won') {
+    setTimeout(() => {
+      const sug = withdrawalSuggestion(b, computeBankroll(b, S.transactions, S.tickets));
+      if (sug && !$('#m-form')) toast(`Seuil de retrait atteint : retrait suggéré de ${money(sug.amount, b)} (à faire toi-même).`, 5000);
+    }, 5200);
+  }
+}
+
+// ---------------- Scanner ----------------
+function setScanStatus(msg) { const el = $('#scan-status'); if (el) el.innerHTML = msg ? `<div class="spinner"></div> ${esc(msg)}` : ''; }
+
+async function enqueue(blobs) {
+  for (const blob of blobs) {
+    if (!blob || !blob.type?.startsWith('image/')) continue;
+    scanQueue.push({ blob, hash: await db.sha256(blob) });
+  }
+  if (!draft) nextInQueue();
+}
+
+async function nextInQueue() {
+  const item = scanQueue.shift();
+  if (!item) return;
+  if (location.hash.split('?')[0] !== '#/scan') {
+    // Attendre la fin de la navigation (qui ferme les feuilles) avant d'en ouvrir une.
+    await new Promise((resolve) => { window.addEventListener('hashchange', () => setTimeout(resolve, 0), { once: true }); location.hash = '#/scan'; });
+  }
+  const existing = S.tickets.find((t) => t.imageHash === item.hash);
+  if (existing) {
+    const open = await confirmSheet({ title: 'Capture déjà importée', body: `<p>Cette capture correspond déjà à <b>${esc(ticketTitle(existing))}</b>. Aucun doublon ne sera créé.</p>`, ok: 'Voir le ticket', cancel: 'Ignorer' });
+    if (open) { scanQueue = []; location.hash = `#/t/${existing.id}`; } else nextInQueue();
+    return;
+  }
+  render();
+  setScanStatus('Analyse de la capture…');
+  let text = ''; let parsed;
+  try {
+    const { recognize } = await import('./ocr.js');
+    ({ text } = await recognize(item.blob, setScanStatus));
+    parsed = parseTicketText(text);
+  } catch (e) {
+    setScanStatus('');
+    toast(`${e.message || 'Lecture impossible'} — saisie manuelle proposée.`, 5000);
+    parsed = { kind: 'ticket', fields: {}, selections: [], confidence: {}, notes: ['La lecture automatique a échoué : saisis les informations.'] };
+  }
+  setScanStatus('');
+
+  if (parsed.kind === 'unrelated' || parsed.kind === 'bookmaker_page') {
+    const go = await confirmSheet({
+      title: parsed.kind === 'unrelated' ? 'Aucun pari détecté' : 'Page de bookmaker sans ticket',
+      body: '<p>Cette image ne ressemble pas à un ticket de pari exploitable. Aucun ticket ne sera créé.</p>',
+      ok: 'Saisir quand même', cancel: 'Ignorer',
+    });
+    if (!go) { nextInQueue(); render(); return; }
+  }
+  if (parsed.kind === 'result') {
+    const ref = parsed.fields.ref;
+    const match = ref && S.tickets.find((t) => t.ref && t.ref.toLowerCase() === ref.toLowerCase());
+    if (match && parsed.fields.shownStatus && parsed.fields.shownStatus !== 'pending') {
+      const go = await confirmSheet({ title: 'Capture de résultat', body: `<p>Elle correspond au ticket <b>${esc(ticketTitle(match))}</b> et affiche « ${esc(STATUS_LABEL[parsed.fields.shownStatus])} ».</p><p>Mettre à jour ce ticket ? (Pas de nouveau ticket créé.)</p>`, ok: 'Mettre à jour', cancel: 'Ignorer' });
+      if (go) await settle(match.id, parsed.fields.shownStatus);
+      nextInQueue(); render(); return;
+    }
+    const go = await confirmSheet({ title: 'Capture de résultat', body: '<p>Cette image ressemble à un résultat ou à un historique de pari, pas à un nouveau ticket. Ouvre le ticket concerné pour indiquer le résultat.</p>', ok: 'Créer un ticket quand même', cancel: 'Ignorer' });
+    if (!go) { nextInQueue(); render(); return; }
+  }
+
+  const imageId = uid('img');
+  await db.putImage(imageId, item.blob);
+  const pre = new URLSearchParams(location.hash.split('?')[1] || '').get('b');
+  const act = activeBankrolls();
+  draft = {
+    fromScan: true, kind: parsed.kind, imageId, imageHash: item.hash, ocrText: text,
+    bankrollId: pre || (act.length === 1 ? act[0].id : ''),
+    ...parsed.fields, selections: parsed.selections || [], confidence: parsed.confidence, notes: parsed.notes,
+  };
+  render();
+}
+
+async function pasteImage() {
+  try {
+    const items = await navigator.clipboard.read();
+    const blobs = [];
+    for (const it of items) {
+      const type = it.types.find((t) => t.startsWith('image/'));
+      if (type) blobs.push(await it.getType(type));
+    }
+    if (!blobs.length) { toast('Aucune image dans le presse-papiers. Copie d\'abord la capture.'); return; }
+    enqueue(blobs);
+  } catch {
+    toast('Collage refusé. Utilise « Importer des captures ».');
+  }
+}
+
+async function checkSharedFiles() {
+  if (!('caches' in window)) return;
+  const cache = await caches.open('climb-share');
+  const keys = await cache.keys();
+  if (!keys.length) return;
+  const blobs = [];
+  for (const k of keys) { const r = await cache.match(k); blobs.push(await r.blob()); await cache.delete(k); }
+  enqueue(blobs);
+}
+
+// ---------------- Routeur ----------------
+function route() {
+  const [path, query] = location.hash.replace(/^#/, '').split('?');
+  const params = new URLSearchParams(query || '');
+  const parts = (path || '/').split('/').filter(Boolean);
+  if (!parts.length) return { name: 'home', html: views.home() };
+  switch (parts[0]) {
+    case 'bankrolls': return { name: 'bankrolls', html: views.bankrolls() };
+    case 'b': return { name: 'bankrolls', html: views.bankroll(parts[1]) };
+    case 't': return { name: 'history', html: views.ticket(parts[1]) };
+    case 'scan': return { name: 'scan', html: views.scan(params) };
+    case 'history': return { name: 'history', html: views.history() };
+    case 'settings': return { name: 'settings', html: views.settings() };
+    default: return { name: 'home', html: views.home() };
+  }
+}
+
+function render() {
+  const { name, html } = route();
+  const main = $('#main');
+  main.innerHTML = html;
+  document.querySelectorAll('nav.tabbar a').forEach((a) => a.classList.toggle('on', a.dataset.tab === name));
+  hydrateImages(main);
+  if ($('#ticket-form')) updateRisk();
+  if (name === 'settings') {
+    navigator.storage?.persisted?.().then((p) => { const el = $('#persist-status'); if (el) el.textContent = p ? 'Stockage protégé contre l\'effacement automatique.' : 'Astuce : installe CLIMB sur l\'écran d\'accueil pour mieux protéger les données.'; });
+  }
+}
+
+// ---------------- Événements ----------------
+document.addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act; const id = el.dataset.id;
+  switch (act) {
+    case 'close-sheet': closeSheet(); break;
+    case 'new-bankroll': bankrollForm(); break;
+    case 'edit-bankroll': bankrollForm(bk(id)); break;
+    case 'withdraw': withdrawSheet(bk(id), el.dataset.amount || ''); break;
+    case 'deposit': depositSheet(bk(id)); break;
+    case 'transfer': transferSheet(bk(id)); break;
+    case 'correction': correctionSheet(bk(id)); break;
+    case 'simulate': simulateSheet(bk(id)); break;
+    case 'settle': settle(id, el.dataset.s); break;
+    case 'paste': pasteImage(); break;
+    case 'manual': {
+      const act2 = activeBankrolls();
+      const pre = new URLSearchParams(location.hash.split('?')[1] || '').get('b');
+      draft = { fromScan: false, selections: [], bankrollId: pre || (act2.length === 1 ? act2[0].id : '') }; render(); break;
+    }
+    case 'add-sel': $('#sels').insertAdjacentHTML('beforeend', selRow({})); break;
+    case 'del-sel': el.closest('.sel').remove(); updateRisk(); break;
+    case 'cancel-draft': case 'ignore-draft': {
+      if (draft?.imageId && !draft.editId) await db.deleteImage(draft.imageId);
+      const wasEdit = draft?.editId; draft = null;
+      if (wasEdit) location.hash = `#/t/${wasEdit}`;
+      else if (scanQueue.length) nextInQueue(); else render();
+      break;
+    }
+    case 'edit-ticket': {
+      const t = tk(id);
+      draft = { ...JSON.parse(JSON.stringify(t)), editId: id, fromScan: false, bankrollId: t.bankrollId || 'none', confidence: {} };
+      location.hash = '#/scan'; break;
+    }
+    case 'delete-ticket': {
+      const t = tk(id);
+      const ok = await confirmSheet({ title: 'Supprimer ce ticket ?', body: '<p>Son impact financier sera annulé par des écritures inverses (tracées dans le journal). La capture sera supprimée.</p>', ok: 'Supprimer', danger: true });
+      if (!ok) return;
+      const txs = reverseTicketTxs(t, S.transactions);
+      S.tickets = S.tickets.filter((x) => x.id !== id);
+      if (t.imageId) await db.deleteImage(t.imageId);
+      await commit(txs, 'ticket_supprimé', { bankrollId: t.bankrollId, summary: `${ticketTitle(t)} — mise ${t.stake}` });
+      toast('Ticket supprimé.'); history.back(); break;
+    }
+    case 'hist-tab': histFilter.tab = el.dataset.tab; render(); break;
+    case 'export': case 'export-light': {
+      const json = await db.exportAll(S, act === 'export');
+      const file = new File([json], `climb-sauvegarde-${today()}.json`, { type: 'application/json' });
+      if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch { /* annulé */ } } else {
+        const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+      }
+      break;
+    }
+    case 'wipe': {
+      const ok = await confirmSheet({ title: 'Tout effacer ?', body: '<p>Toutes les bankrolls, tickets et captures de ce téléphone seront supprimés définitivement. Exporte une sauvegarde avant si besoin.</p>', ok: 'Tout effacer', danger: true });
+      if (!ok) return;
+      for (const k of await db.allImageKeys()) await db.deleteImage(k);
+      S = db.emptyState(); await persist(); location.hash = '#/'; render(); break;
+    }
+    default: break;
+  }
+});
+
+document.addEventListener('change', async (e) => {
+  const inp = e.target.closest('[data-input]');
+  if (inp?.dataset.input === 'pick') { await enqueue([...inp.files]); inp.value = ''; }
+  if (inp?.dataset.input === 'import') {
+    const file = inp.files[0]; if (!file) return;
+    const ok = await confirmSheet({ title: 'Importer la sauvegarde ?', body: '<p>Les données actuelles de ce téléphone seront remplacées par celles du fichier.</p>', ok: 'Remplacer', danger: true });
+    if (ok) { try { S = { ...db.emptyState(), ...(await db.importAll(await file.text())) }; toast('Sauvegarde importée.'); render(); } catch (err) { toast(err.message); } }
+    inp.value = '';
+  }
+  if (inp?.dataset.input === 'currency') { S.settings.currency = inp.value; await persist(); }
+  if (e.target.closest('#hist-form')) {
+    const f = new FormData($('#hist-form'));
+    histFilter = { ...histFilter, ...Object.fromEntries(f.entries()) }; render();
+  }
+});
+
+document.addEventListener('input', (e) => { if (e.target.closest('#ticket-form')) updateRisk(); });
+document.addEventListener('submit', (e) => { if (e.target.id === 'ticket-form') { e.preventDefault(); saveDraft(e.target); } });
+document.addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+  if (files.length) { e.preventDefault(); enqueue(files); }
+});
+
+window.addEventListener('hashchange', () => { closeSheet(); render(); window.scrollTo(0, 0); });
+
+// ---------------- Démarrage ----------------
+(async function init() {
+  S = await db.loadState();
+  db.requestPersist();
+  render();
+  if (new URLSearchParams(location.hash.split('?')[1] || '').get('shared')) checkSharedFiles();
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+})();
