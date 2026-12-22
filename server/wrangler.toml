@@ -1,0 +1,13 @@
+# Serveur de notifications de Piton (Cloudflare Workers, offre gratuite).
+name = "piton-notifs"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# Toutes les 5 minutes : regarder les scores des tickets surveillés.
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Stockage. L'identifiant est rempli à la création (npx wrangler kv namespace create PITON).
+[[kv_namespaces]]
+binding = "PITON"
+id = "A_REMPLIR"

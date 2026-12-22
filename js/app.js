@@ -30,7 +30,7 @@ const cur = (b) => b?.currency || S.settings.currency || '€';
 const money = (n, b) => fmtMoney(n, cur(b));
 const activeBankrolls = () => S.bankrolls.filter((b) => b.status === 'active');
 
-async function persist() { await db.saveState(S); }
+async function persist() { await db.saveState(S); scheduleWatch(); }
 
 function log(action, details = {}) {
   S.audit.push({ id: uid('log'), date: new Date().toISOString(), action, ...details });
@@ -336,6 +336,77 @@ function scoreSection(t) {
     <p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.</p>`;
 }
 const scoreVisible = (t) => scoresOn() && !isSettled(t.status) && (t.selections || []).length > 0;
+
+// ---------------- Notifications (serveur Cloudflare) ----------------
+const PUSH_DEFAULT = ''; // adresse du serveur, remplie après la mise en ligne
+const pushServer = () => (S.settings.pushServer || PUSH_DEFAULT).replace(/\/+$/, '');
+const b64uBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
+function pushToken() {
+  if (!S.settings.pushToken) {
+    let s = ''; for (const b of crypto.getRandomValues(new Uint8Array(24))) s += String.fromCharCode(b);
+    S.settings.pushToken = btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  return S.settings.pushToken;
+}
+async function pushApi(path, body) {
+  const res = await fetch(pushServer() + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'content-type': 'application/json', 'x-piton-token': pushToken() },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Erreur ${res.status}`);
+  return data;
+}
+const isInstalled = () => window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone === true;
+
+async function enablePush() {
+  if (!pushServer()) { toast('Indique d\'abord l\'adresse du serveur.'); return; }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    toast(isInstalled() ? 'Ce téléphone ne gère pas les notifications web (iOS 16.4 minimum).' : 'Sur iPhone, ouvre Piton depuis son icône sur l\'écran d\'accueil, puis réessaie.', 6000);
+    return;
+  }
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') { toast('Notifications refusées. Tu peux les autoriser dans Réglages iPhone → Notifications → Piton.', 6000); return; }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const { publicKey } = await pushApi('/vapid');
+    const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uBytes(publicKey) });
+    await pushApi('/register', { subscription: sub.toJSON() });
+    S.settings.pushServer = pushServer(); S.settings.pushOn = true; await persist();
+    await syncWatch(true);
+    toast('Notifications activées ✓'); render();
+  } catch (e) { toast(`Échec : ${e.message}`, 6000); }
+}
+async function disablePush() {
+  try { const reg = await navigator.serviceWorker.ready; await (await reg.pushManager.getSubscription())?.unsubscribe(); } catch { /* déjà désinscrit */ }
+  S.settings.pushOn = false; await persist(); toast('Notifications désactivées.'); render();
+}
+
+/** Envoie au serveur la liste des tickets en cours déjà reliés à un match (rien d'autre). */
+let lastWatch = ''; let watchTimer = null;
+async function syncWatch(force = false) {
+  if (!S.settings.pushOn || !pushServer() || !navigator.onLine) return;
+  const tickets = S.tickets.filter((t) => t.status === TICKET_STATUS.PENDING && (t.selections || []).some((s) => s.espn))
+    .map((t) => ({ id: t.id, title: ticketTitle(t), selections: (t.selections || []).map((s) => ({ event: s.event, market: s.market, pick: s.pick, espn: s.espn || null })) }));
+  const body = JSON.stringify(tickets);
+  if (!force && body === lastWatch) return;
+  try { await pushApi('/watch', { tickets }); lastWatch = body; } catch { /* hors ligne : on réessaiera */ }
+}
+const scheduleWatch = () => { clearTimeout(watchTimer); watchTimer = setTimeout(() => syncWatch(), 1500); };
+
+function pushSettings() {
+  const on = S.settings.pushOn;
+  return `<section class="card"><h3>Notifications</h3>
+    <p class="small">Même quand Piton est fermé, ton serveur regarde les scores de tes tickets toutes les 5 minutes et te prévient quand un résultat est connu. Tu confirmes ensuite dans Piton.</p>
+    ${!isInstalled() ? '<p class="small warn">Sur iPhone, les notifications ne marchent que si Piton est ouvert depuis son icône sur l\'écran d\'accueil.</p>' : ''}
+    <label class="small">Adresse du serveur<input data-input="push-server" value="${esc(pushServer())}" placeholder="https://piton-notifs.….workers.dev"></label>
+    <div class="row gap wrap mt">
+      ${on ? '<button class="btn" data-act="push-test">Envoyer un test</button><button class="btn ghost" data-act="push-off">Désactiver</button>'
+        : '<button class="btn primary" data-act="push-on">Activer les notifications</button>'}
+    </div>
+    <p class="small muted">${on ? 'Activées sur ce téléphone.' : 'Désactivées.'} Le serveur ne reçoit que les matchs de tes tickets en cours et ton choix : ni montants, ni bankrolls.</p></section>`;
+}
 
 // ---------------- Écrans ----------------
 const views = {};
@@ -787,6 +858,7 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
     <p class="small">Quand Piton est ouvert, il cherche les matchs de tes tickets en cours (foot, basket, hockey, tennis, rugby…) et te propose le résultat. Tu confirmes toujours toi-même.</p>
     <p class="small muted">Source : ESPN (publique, non officielle : elle peut changer sans prévenir). Seuls les noms des matchs sont recherchés ; rien sur toi n'est envoyé.</p>
     <button class="btn" data-act="toggle-scores">${scoresOn() ? 'Désactiver' : 'Activer'} le suivi</button></section>
+  ${pushSettings()}
   <section class="card"><h3>Devise par défaut</h3>
     <select data-input="currency"><option value="€" ${S.settings.currency === '€' ? 'selected' : ''}>Euro (€)</option><option value="$" ${S.settings.currency === '$' ? 'selected' : ''}>Dollar ($)</option></select></section>
   <section class="card"><h3>Installer sur l'écran d'accueil</h3>
@@ -795,7 +867,7 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
     <ul class="small">
       <li>Piton ne place jamais de pari et ne fait jamais de retrait à ta place.</li>
       <li>Lecture des captures sur l'appareil : vérifie toujours les champs surlignés.</li>
-      <li>Les scores sont suivis quand Piton est ouvert ; pas encore de notifications quand il est fermé (il faut un petit serveur : prochaine étape).</li>
+      <li>Les scores sont suivis quand Piton est ouvert ; quand il est fermé, ce sont les notifications (si tu les as activées) qui te préviennent.</li>
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
@@ -1366,6 +1438,9 @@ document.addEventListener('click', async (e) => {
       toast('Ce match est écarté. Piton cherche un autre match…', 2500); render(); await refreshScores({ force: true }); break;
     }
     case 'score-unreject': { const s = tk(id).selections[Number(el.dataset.i)]; delete s.espnReject; liveScores.delete(id); await persist(); render(); await refreshScores({ force: true }); break; }
+    case 'push-on': enablePush(); break;
+    case 'push-off': disablePush(); break;
+    case 'push-test': try { const r = await pushApi('/test', {}); toast(r.devices ? 'Test envoyé : la notification arrive dans quelques secondes.' : 'Aucun appareil inscrit : réactive les notifications.', 5000); } catch (e) { toast(`Échec : ${e.message}`, 5000); } break;
     case 'toggle-scores': S.settings.autoScores = !scoresOn(); await persist(); render(); if (scoresOn()) refreshScores({ force: true }); break;
     case 'bm-real': bmRealSheet(el.dataset.k); break;
     case 'bm-move': bmMoveSheet(el.dataset.k, el.dataset.type); break;
@@ -1408,6 +1483,7 @@ document.addEventListener('change', async (e) => {
     inp.value = '';
   }
   if (inp?.dataset.input === 'currency') { S.settings.currency = inp.value; await persist(); }
+  if (inp?.dataset.input === 'push-server') { const v = inp.value.trim(); if (v && !/^https:\/\//.test(v)) { toast('L\'adresse doit commencer par https://'); return; } S.settings.pushServer = v; await persist(); toast('Adresse enregistrée.'); }
   if (e.target.closest('#hist-form')) {
     const f = new FormData($('#hist-form'));
     histFilter = { ...histFilter, ...Object.fromEntries(f.entries()) }; render();

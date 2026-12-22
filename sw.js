@@ -1,5 +1,5 @@
 // Piton — service worker : hors ligne + réception des captures partagées (Android).
-const VERSION = 'piton-v11';
+const VERSION = 'piton-v12';
 const SHELL = [
   './', './index.html', './css/style.css', './manifest.webmanifest',
   './js/app.js', './js/engine.js', './js/plan.js', './js/stats.js', './js/books.js', './js/scores.js', './js/parser.js', './js/db.js', './js/ocr.js',
@@ -54,4 +54,45 @@ self.addEventListener('fetch', (e) => {
     if (res.ok) caches.open(VERSION).then((c) => c.put(e.request, res.clone()));
     return res;
   }).catch(() => caches.match(e.request).then((r) => r || caches.match('./index.html'))));
+});
+
+// ---------------- Notifications ----------------
+// Le serveur envoie un simple « réveil » ; on va chercher les messages chez lui.
+function readSettings() {
+  return new Promise((resolve) => {
+    const req = indexedDB.open('piton');
+    req.onerror = () => resolve({});
+    req.onsuccess = () => {
+      try {
+        const get = req.result.transaction('kv', 'readonly').objectStore('kv').get('state');
+        get.onsuccess = () => resolve(get.result?.settings || {});
+        get.onerror = () => resolve({});
+      } catch { resolve({}); }
+    };
+  });
+}
+
+self.addEventListener('push', (e) => {
+  e.waitUntil((async () => {
+    let messages = [];
+    try {
+      const s = await readSettings();
+      const res = await fetch(`${String(s.pushServer || '').replace(/\/+$/, '')}/inbox`, { headers: { 'x-piton-token': s.pushToken || '' } });
+      messages = (await res.json()).messages || [];
+    } catch { /* hors ligne : message générique ci-dessous */ }
+    if (!messages.length) messages = [{ title: 'Piton', body: 'Du nouveau sur un de tes paris. Ouvre Piton.', url: './', tag: 'piton' }];
+    await Promise.all(messages.map((m) => self.registration.showNotification(m.title, {
+      body: m.body, tag: m.tag, icon: './icons/icon-192.png', badge: './icons/favicon-32.png', data: { url: m.url || './' },
+    })));
+  })());
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = new URL(e.notification.data?.url || './', self.registration.scope).href;
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+    const win = list[0];
+    if (win) return win.navigate(url).then((w) => (w || win).focus()).catch(() => win.focus());
+    return self.clients.openWindow(url);
+  }));
 });
