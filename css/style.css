@@ -157,3 +157,4 @@ table.paliers { width: 100%; border-collapse: collapse; font-size: 14px; font-va
 
 .paliers tr.r-plan.relay td { color: var(--pos); font-style: normal; }
 .plan-box ul { margin: 0; }
+.brand img.wordmark { border-radius: 0; height: 26px; width: auto; }
