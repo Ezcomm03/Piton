@@ -1,7 +1,7 @@
-# CLIMB
+# Piton
 
 Suivi personnel de plusieurs bankrolls (montantes). C'est une appli web qu'on installe sur l'écran d'accueil du téléphone.
-CLIMB ne place jamais de pari et ne fait jamais de retrait à ta place.
+Piton ne place jamais de pari et ne fait jamais de retrait à ta place.
 
 ## Ce que fait la v1
 - Plusieurs bankrolls indépendantes : capital, objectif, mode Full Auto / Semi-Auto, bookmakers, limites, règles de retrait et état.

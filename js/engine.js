@@ -1,4 +1,4 @@
-// CLIMB — moteur de calcul déterministe.
+// Piton — moteur de calcul déterministe.
 // Aucune dépendance au DOM : testable avec `node --test`.
 // Règle d'or : les soldes ne sont JAMAIS stockés, ils sont recalculés depuis le journal de transactions.
 

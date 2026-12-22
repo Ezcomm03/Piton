@@ -1,4 +1,4 @@
-// CLIMB — lecture d'un texte de ticket (sortie OCR) -> champs structurés + confiance.
+// Piton — lecture d'un texte de ticket (sortie OCR) -> champs structurés + confiance.
 // Pur, sans DOM : testable avec node. Mécanisme générique + indices par bookmaker.
 
 export const BOOKMAKERS = [

@@ -1,9 +1,9 @@
-// CLIMB — service worker : hors ligne + réception des captures partagées (Android).
-const VERSION = 'climb-v1';
+// Piton — service worker : hors ligne + réception des captures partagées (Android).
+const VERSION = 'piton-v2';
 const SHELL = [
   './', './index.html', './css/style.css', './manifest.webmanifest',
   './js/app.js', './js/engine.js', './js/parser.js', './js/db.js', './js/ocr.js',
-  './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png',
+  './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png', './icons/logo.svg',
 ];
 
 self.addEventListener('install', (e) => {
@@ -12,7 +12,7 @@ self.addEventListener('install', (e) => {
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((keys) => Promise.all(
-    keys.filter((k) => k !== VERSION && k !== 'climb-share' && k !== 'climb-ocr').map((k) => caches.delete(k)),
+    keys.filter((k) => k !== VERSION && k !== 'piton-share' && k !== 'piton-ocr').map((k) => caches.delete(k)),
   )).then(() => self.clients.claim()));
 });
 
@@ -23,7 +23,7 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method === 'POST' && url.pathname.endsWith('/share-target')) {
     e.respondWith((async () => {
       const form = await e.request.formData();
-      const cache = await caches.open('climb-share');
+      const cache = await caches.open('piton-share');
       let i = 0;
       for (const f of form.getAll('images')) {
         if (f && f.type && f.type.startsWith('image/')) {
@@ -38,7 +38,7 @@ self.addEventListener('fetch', (e) => {
 
   // Moteur OCR (CDN) : mis en cache après le premier chargement pour fonctionner hors ligne.
   if (url.hostname === 'cdn.jsdelivr.net' || url.hostname.endsWith('tessdata.projectnaptha.com')) {
-    e.respondWith(caches.open('climb-ocr').then(async (c) => {
+    e.respondWith(caches.open('piton-ocr').then(async (c) => {
       const hit = await c.match(e.request);
       if (hit) return hit;
       const res = await fetch(e.request);

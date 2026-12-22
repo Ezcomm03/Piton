@@ -1,5 +1,5 @@
-// CLIMB — stockage local (IndexedDB). Les données ne quittent jamais le téléphone.
-const DB_NAME = 'climb';
+// Piton — stockage local (IndexedDB). Les données ne quittent jamais le téléphone.
+const DB_NAME = 'piton';
 const VERSION = 1;
 
 let _db;
@@ -66,12 +66,12 @@ export async function exportAll(state, withImages = true) {
       if (b) images[k] = await blobToDataURL(b);
     }
   }
-  return JSON.stringify({ app: 'CLIMB', exportedAt: new Date().toISOString(), state, images });
+  return JSON.stringify({ app: 'Piton', exportedAt: new Date().toISOString(), state, images });
 }
 
 export async function importAll(json) {
   const data = JSON.parse(json);
-  if (data.app !== 'CLIMB' || !data.state) throw new Error('Fichier de sauvegarde CLIMB invalide');
+  if (data.app !== 'Piton' || !data.state) throw new Error('Fichier de sauvegarde Piton invalide');
   for (const [k, d] of Object.entries(data.images || {})) await putImage(k, await dataURLToBlob(d));
   await saveState(data.state);
   return data.state;

@@ -1,4 +1,4 @@
-// CLIMB — application (UI). Toute la logique financière passe par engine.js.
+// Piton — application (UI). Toute la logique financière passe par engine.js.
 import {
   TX, TICKET_STATUS, STATUS_LABEL, round2, isSettled, totalOdds, potentialReturn,
   computeBankroll, riskSignal, impliedProbability, withdrawalSuggestion, simulateWithdrawal,
@@ -157,7 +157,7 @@ views.home = () => {
   const open = S.tickets.filter((t) => !isSettled(t.status)).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   const alerts = alertsFor();
   return `
-    <header class="top"><h1>CLIMB</h1><a class="icon-btn push" href="#/settings" aria-label="Réglages">⚙︎</a></header>
+    <header class="top"><h1 class="brand"><img src="icons/logo.svg" alt="" width="34" height="34">Piton</h1><a class="icon-btn push" href="#/settings" aria-label="Réglages">⚙︎</a></header>
     ${S.bankrolls.length ? `<section class="hero card">
       <div><span class="lbl">Gains sécurisés (retirés)</span><div class="big pos">${fmtMoney(secured, S.settings.currency)}</div></div>
       <div class="right"><span class="lbl">Engagé</span><div>${fmtMoney(exposed, S.settings.currency)}</div></div>
@@ -263,7 +263,7 @@ views.scan = (params) => {
     </div>
     <div id="scan-status" class="muted"></div>
     <details class="card"><summary>Astuce iPhone : le plus rapide</summary>
-      <p>Après la capture, touche la vignette en bas à gauche → <b>Partager</b> → <b>Copier</b>, puis ouvre CLIMB et touche <b>Coller une capture</b>. (iOS ne permet pas encore aux applis web d'apparaître dans la feuille de partage ; sur Android, CLIMB y apparaît une fois installée.)</p></details>
+      <p>Après la capture, touche la vignette en bas à gauche → <b>Partager</b> → <b>Copier</b>, puis ouvre Piton et touche <b>Coller une capture</b>. (iOS ne permet pas encore aux applis web d'apparaître dans la feuille de partage ; sur Android, Piton y apparaît une fois installée.)</p></details>
     ${params.get('b') ? `<p class="small muted">Bankroll présélectionnée : ${esc(bk(params.get('b'))?.name || '')}</p>` : ''}`;
 };
 
@@ -486,16 +486,16 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
   <section class="card"><h3>Devise par défaut</h3>
     <select data-input="currency"><option value="€" ${S.settings.currency === '€' ? 'selected' : ''}>Euro (€)</option><option value="$" ${S.settings.currency === '$' ? 'selected' : ''}>Dollar ($)</option></select></section>
   <section class="card"><h3>Installer sur l'écran d'accueil</h3>
-    <p class="small">iPhone : dans Safari, touche <b>Partager</b> → <b>Sur l'écran d'accueil</b>. CLIMB s'ouvre ensuite en plein écran, comme une appli, et fonctionne hors ligne.</p></section>
+    <p class="small">iPhone : dans Safari, touche <b>Partager</b> → <b>Sur l'écran d'accueil</b>. Piton s'ouvre ensuite en plein écran, comme une appli, et fonctionne hors ligne.</p></section>
   <section class="card"><h3>Ce que fait (et ne fait pas) cette version</h3>
     <ul class="small">
-      <li>CLIMB ne place jamais de pari et ne fait jamais de retrait à ta place.</li>
+      <li>Piton ne place jamais de pari et ne fait jamais de retrait à ta place.</li>
       <li>Lecture des captures sur l'appareil : vérifie toujours les champs surlignés.</li>
       <li>Pas encore de suivi automatique des scores ni de notifications push (il faut un serveur et une API sportive : prochaine étape). En attendant, tu indiques le résultat affiché par le bookmaker.</li>
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
-  <p class="small muted center">CLIMB v1 · usage personnel</p>`;
+  <p class="small muted center">Piton v1 · usage personnel</p>`;
 
 // ---------------- Formulaires bankroll & mouvements ----------------
 function bankrollForm(b) {
@@ -784,7 +784,7 @@ async function pasteImage() {
 
 async function checkSharedFiles() {
   if (!('caches' in window)) return;
-  const cache = await caches.open('climb-share');
+  const cache = await caches.open('piton-share');
   const keys = await cache.keys();
   if (!keys.length) return;
   const blobs = [];
@@ -817,7 +817,7 @@ function render() {
   hydrateImages(main);
   if ($('#ticket-form')) updateRisk();
   if (name === 'settings') {
-    navigator.storage?.persisted?.().then((p) => { const el = $('#persist-status'); if (el) el.textContent = p ? 'Stockage protégé contre l\'effacement automatique.' : 'Astuce : installe CLIMB sur l\'écran d\'accueil pour mieux protéger les données.'; });
+    navigator.storage?.persisted?.().then((p) => { const el = $('#persist-status'); if (el) el.textContent = p ? 'Stockage protégé contre l\'effacement automatique.' : 'Astuce : installe Piton sur l\'écran d\'accueil pour mieux protéger les données.'; });
   }
 }
 
@@ -869,7 +869,7 @@ document.addEventListener('click', async (e) => {
     case 'hist-tab': histFilter.tab = el.dataset.tab; render(); break;
     case 'export': case 'export-light': {
       const json = await db.exportAll(S, act === 'export');
-      const file = new File([json], `climb-sauvegarde-${today()}.json`, { type: 'application/json' });
+      const file = new File([json], `piton-sauvegarde-${today()}.json`, { type: 'application/json' });
       if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch { /* annulé */ } } else {
         const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
       }

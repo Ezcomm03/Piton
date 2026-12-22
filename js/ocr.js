@@ -1,4 +1,4 @@
-// CLIMB — OCR sur l'appareil (Tesseract.js). L'image n'est envoyée à aucun serveur :
+// Piton — OCR sur l'appareil (Tesseract.js). L'image n'est envoyée à aucun serveur :
 // seul le moteur et le dictionnaire (fra+eng) sont téléchargés une fois puis mis en cache.
 const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
 
