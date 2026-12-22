@@ -1,9 +1,9 @@
 // Piton — service worker : hors ligne + réception des captures partagées (Android).
-const VERSION = 'piton-v6';
+const VERSION = 'piton-v7';
 const SHELL = [
   './', './index.html', './css/style.css', './manifest.webmanifest',
   './js/app.js', './js/engine.js', './js/plan.js', './js/parser.js', './js/db.js', './js/ocr.js',
-  './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png', './icons/logo-96.png', './icons/favicon-32.png',
+  './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png', './icons/logo-mark-128.png', './icons/favicon-32.png',
 ];
 
 self.addEventListener('install', (e) => {

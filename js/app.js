@@ -279,7 +279,7 @@ views.home = () => {
   const open = S.tickets.filter((t) => !isSettled(t.status)).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   const alerts = alertsFor();
   return `
-    <header class="top"><h1 class="brand"><img src="icons/logo-96.png?v=2" alt="" width="34" height="34">Piton</h1><a class="icon-btn push" href="#/settings" aria-label="Réglages">⚙︎</a></header>
+    <header class="top"><h1 class="brand"><img src="icons/logo-mark-128.png?v=3" alt="" width="44" height="44">Piton</h1><a class="icon-btn push" href="#/settings" aria-label="Réglages">⚙︎</a></header>
     ${S.bankrolls.length ? `<section class="hero card">
       <div><span class="lbl">Gains sécurisés (retirés)</span><div class="big pos">${fmtMoney(secured, S.settings.currency)}</div></div>
       <div class="right"><span class="lbl">Engagé</span><div>${fmtMoney(exposed, S.settings.currency)}</div></div>
