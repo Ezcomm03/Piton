@@ -32,6 +32,6 @@ Pense à exporter une sauvegarde de temps en temps (Réglages → Exporter).
 ## Développement
 ```
 node --test tests/engine.test.mjs tests/parser.test.mjs tests/plan.test.mjs   # tests
-node tools/make-icons.mjs                                 # régénère les icônes
+# Logo : icons/icon-1024.png (source), déclinée en 512, 192, 180 (iPhone), 96 (en-tête) et 32 (favicon).
 ```
 Après une modification, change `VERSION` dans `sw.js` pour forcer la mise à jour du cache.
