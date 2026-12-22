@@ -4,7 +4,11 @@ Suivi personnel de plusieurs bankrolls (montantes). C'est une appli web qu'on in
 Piton ne place jamais de pari et ne fait jamais de retrait à ta place.
 
 ## Ce que fait la v1
-- Plusieurs bankrolls indépendantes : capital, objectif, mode Full Auto / Semi-Auto, bookmakers, limites, règles de retrait et état.
+- Plusieurs bankrolls indépendantes : capital, objectif, bookmakers, limites et état.
+- Deux modes de plan :
+  - **Full Auto** : après chaque palier gagné, Piton calcule combien retirer et combien rejouer (part du gain à sécuriser + arrondi de la mise), puis estime combien de paliers il reste avant l'objectif.
+  - **Manuel** : tu écris ta mise palier par palier ; Piton te dit de retirer tout ce qui dépasse.
+- Tableau de bord par montante (les autres paris ne sont pas mélangés) : palier actuel, paris joués, gagnés et perdus, total misé, total gagné, en cours, sécurisé, bilan réel, tableau des paliers passés et prévus.
 - Scanner de captures : lecture **sur le téléphone** (Tesseract.js). Les champs incertains sont surlignés et il y a toujours une confirmation avant d'enregistrer.
 - Détection des doublons (même image, même référence ou mêmes caractéristiques), des images sans rapport et des captures de résultat.
 - Comptabilité tenue par un journal de transactions : dépôt, mise, règlement, retrait, transfert, correction. Rien n'est effacé, chaque correction passe par une écriture inverse.
@@ -27,7 +31,7 @@ Pense à exporter une sauvegarde de temps en temps (Réglages → Exporter).
 
 ## Développement
 ```
-node --test tests/engine.test.mjs tests/parser.test.mjs   # tests du moteur et du lecteur
+node --test tests/engine.test.mjs tests/parser.test.mjs tests/plan.test.mjs   # tests
 node tools/make-icons.mjs                                 # régénère les icônes
 ```
 Après une modification, change `VERSION` dans `sw.js` pour forcer la mise à jour du cache.
