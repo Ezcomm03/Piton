@@ -10,6 +10,7 @@ import { planOf, nextAction, projectToGoal, dashboardStats, DEFAULT_PLAN } from 
 import { filterTickets, computeStats, summary, settledDate, ticketsCSV, transactionsCSV } from './stats.js';
 import { listBookmakers, allAccounts, bmKey, adjustmentTx } from './books.js';
 import { checkTicket, splitEvent, wentLong } from './scores.js';
+import { newCode, normCode, deriveKeys, seal, open as openBackup, backupPayload } from './backup.js';
 import * as db from './db.js';
 
 // ---------------- État ----------------
@@ -30,7 +31,7 @@ const cur = (b) => b?.currency || S.settings.currency || '€';
 const money = (n, b) => fmtMoney(n, cur(b));
 const activeBankrolls = () => S.bankrolls.filter((b) => b.status === 'active');
 
-async function persist() { await db.saveState(S); scheduleWatch(); }
+async function persist() { await db.saveState(S); scheduleWatch(); scheduleBackup(); }
 
 function log(action, details = {}) {
   S.audit.push({ id: uid('log'), date: new Date().toISOString(), action, ...details });
@@ -351,7 +352,7 @@ function pushToken() {
 async function pushApi(path, body) {
   const res = await fetch(pushServer() + path, {
     method: body ? 'POST' : 'GET',
-    headers: { 'content-type': 'application/json', 'x-piton-token': pushToken() },
+    headers: { 'content-type': 'application/json', 'x-piton-token': pushToken(), ...(S.settings.backupId ? { 'x-piton-backup': S.settings.backupId } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
@@ -400,13 +401,153 @@ function pushSettings() {
   return `<section class="card"><h3>Notifications</h3>
     <p class="small">Même quand Piton est fermé, ton serveur regarde les scores de tes tickets toutes les 5 minutes et te prévient quand un résultat est connu. Tu confirmes ensuite dans Piton.</p>
     ${!isInstalled() ? '<p class="small warn">Sur iPhone, les notifications ne marchent que si Piton est ouvert depuis son icône sur l\'écran d\'accueil.</p>' : ''}
-    <label class="small">Adresse du serveur<input data-input="push-server" value="${esc(pushServer())}" placeholder="https://piton-notifs.….workers.dev"></label>
-    <div class="row gap wrap mt">
+    <div class="row gap wrap">
       ${on ? '<button class="btn" data-act="push-test">Envoyer un test</button><button class="btn ghost" data-act="push-off">Désactiver</button>'
         : '<button class="btn primary" data-act="push-on">Activer les notifications</button>'}
     </div>
-    <p class="small muted">${on ? 'Activées sur ce téléphone.' : 'Désactivées.'} Le serveur ne reçoit que les matchs de tes tickets en cours et ton choix : ni montants, ni bankrolls.</p></section>`;
+    <p class="small muted">${on ? 'Activées sur ce téléphone.' : 'Désactivées.'} Pour le suivi, le serveur ne reçoit que les matchs de tes tickets en cours et ton choix.</p></section>`;
 }
+
+// ---------------- Sauvegarde en ligne (chiffrée) ----------------
+const okServer = (u) => /^https:\/\//.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(u); // http : tests sur ce PC uniquement
+const backupOn = () => !!S.settings.backupCode;
+const backupAt = () => Number(localStorage.getItem('piton-backup-at') || 0);
+let backupTimer = null; let lastBackupHash = ''; let backupBusy = false;
+
+async function backupNow({ quiet = true } = {}) {
+  if (!backupOn() || !pushServer() || !navigator.onLine || backupBusy) return false;
+  backupBusy = true;
+  try {
+    const keys = await deriveKeys(S.settings.backupCode);
+    const payload = backupPayload(S);
+    const hash = await db.sha256(new Blob([JSON.stringify(payload.state)]));
+    if (quiet && hash === lastBackupHash) return true;
+    const res = await fetch(`${pushServer()}/backup`, {
+      method: 'PUT', headers: { 'content-type': 'application/json', 'x-piton-backup': keys.id },
+      body: JSON.stringify(await seal(payload, keys)),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Erreur ${res.status}`);
+    lastBackupHash = hash; localStorage.setItem('piton-backup-at', String(Date.now()));
+    if (!quiet) toast('Sauvegarde envoyée ✓');
+    return true;
+  } catch (e) {
+    if (!quiet) toast(`Échec de la sauvegarde : ${e.message}`, 6000);
+    return false;
+  } finally { backupBusy = false; }
+}
+const scheduleBackup = () => { if (!backupOn()) return; clearTimeout(backupTimer); backupTimer = setTimeout(() => backupNow(), 15e3); };
+
+const codeBox = (code) => `<div class="code-box"><code>${esc(code)}</code><button class="btn small" data-x="copy">Copier</button></div>`;
+function bindCopy(el, code) {
+  el.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-x="copy"]')) {
+      try { await navigator.clipboard.writeText(code); toast('Code copié. Colle-le dans tes notes.'); } catch { toast('Copie impossible : recopie le code à la main.'); }
+    }
+  });
+}
+
+/** Affiche le nouveau code ; l'utilisateur doit confirmer l'avoir noté. */
+function newCodeSheet(code) {
+  return new Promise((resolve) => {
+    openSheet(`<h2>Ton code de récupération</h2>
+      <div class="sheet-body"><p>Note-le maintenant (Notes, capture d'écran…). C'est la <b>seule</b> façon de récupérer tes données sur une nouvelle installation.</p>
+      ${codeBox(code)}
+      <p class="small warn">Si tu perds ce code, personne ne pourra récupérer ta sauvegarde : elle est chiffrée avec lui.</p>
+      <label class="check small"><input type="checkbox" data-x="noted"> J'ai noté mon code</label></div>
+      <div class="row gap"><button class="btn ghost grow" data-x="no">Annuler</button><button class="btn primary grow" data-x="yes" disabled>Activer</button></div>`, (el) => {
+      bindCopy(el, code);
+      el.querySelector('[data-x="noted"]').addEventListener('change', (e) => { el.querySelector('[data-x="yes"]').disabled = !e.target.checked; });
+      el.addEventListener('click', (e) => {
+        const x = e.target.closest('button[data-x]')?.dataset.x;
+        if (x === 'yes' || x === 'no') { closeSheet(); resolve(x === 'yes'); }
+      });
+    });
+    $('#sheet .sheet-backdrop').addEventListener('click', () => resolve(false), { once: true });
+  });
+}
+
+async function enableBackup() {
+  if (!pushServer()) { toast('Indique d\'abord l\'adresse de ton serveur.'); return; }
+  const code = newCode();
+  if (!(await newCodeSheet(code))) return;
+  toast('Préparation de la sauvegarde…');
+  const keys = await deriveKeys(code);
+  S.settings.backupCode = code; S.settings.backupId = keys.id;
+  if (!(await backupNow({ quiet: false }))) { delete S.settings.backupCode; delete S.settings.backupId; await db.saveState(S); render(); return; }
+  S.settings.pushToken = keys.token; // les notifications suivent désormais le code
+  await persist();
+  if (S.settings.pushOn) await reRegisterPush();
+  render();
+}
+
+async function reRegisterPush() {
+  try {
+    const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+    if (sub) { await pushApi('/register', { subscription: sub.toJSON() }); await syncWatch(true); }
+  } catch { /* on réessaiera à la prochaine activation */ }
+}
+
+function showCodeSheet() {
+  const code = S.settings.backupCode;
+  openSheet(`<h2>Code de récupération</h2><div class="sheet-body"><p>Garde-le en lieu sûr : il donne accès à toutes tes données.</p>${codeBox(code)}</div>
+    <button class="btn grow" data-act="close-sheet">Fermer</button>`, (el) => bindCopy(el, code));
+}
+
+function restoreSheet() {
+  openSheet(`<h2>Restaurer avec mon code</h2>
+    <form id="restore-form" class="form sheet-body">
+      <label>Adresse du serveur<input name="server" value="${esc(pushServer())}" placeholder="https://piton-notifs.….workers.dev" autocomplete="off" required></label>
+      <label>Code de récupération<input name="code" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>
+      <p class="small muted">Les captures de tickets ne font pas partie de la sauvegarde en ligne ; tout le reste revient.</p>
+      <div class="row gap"><button type="button" class="btn ghost grow" data-act="close-sheet">Annuler</button><button class="btn primary grow">Restaurer</button></div>
+    </form>`, (el) => {
+    el.querySelector('#restore-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = new FormData(e.target);
+      const server = String(f.get('server') || '').trim().replace(/\/+$/, '');
+      const code = normCode(f.get('code'));
+      if (!okServer(server)) { toast('L\'adresse doit commencer par https://'); return; }
+      if (!code) { toast('Code invalide : 20 caractères, ex. 7KQ2-M9XA-…'); return; }
+      const btn = e.target.querySelector('button.primary'); btn.disabled = true; btn.textContent = 'Recherche…';
+      try {
+        const keys = await deriveKeys(code);
+        const res = await fetch(`${server}/backup`, { headers: { 'x-piton-backup': keys.id } });
+        if (res.status === 404) throw new Error('Aucune sauvegarde pour ce code. Vérifie-le.');
+        if (!res.ok) throw new Error(`Serveur injoignable (${res.status})`);
+        const data = await openBackup(await res.json(), keys);
+        if (data.app !== 'Piton' || !data.state) throw new Error('Sauvegarde invalide');
+        closeSheet();
+        if (S.bankrolls.length || S.tickets.length) {
+          const ok = await confirmSheet({ title: 'Remplacer les données ?', body: `<p>Les données actuelles de ce téléphone seront remplacées par la sauvegarde du ${esc(fmtDateTime(data.savedAt))}.</p>`, ok: 'Remplacer', danger: true });
+          if (!ok) return;
+        }
+        S = { ...db.emptyState(), ...data.state, settings: { ...data.state.settings, pushServer: server, backupCode: code, backupId: keys.id, pushToken: keys.token, pushOn: false } };
+        await persist();
+        lastBackupHash = await db.sha256(new Blob([JSON.stringify(backupPayload(S).state)]));
+        localStorage.setItem('piton-backup-at', String(Date.parse(data.savedAt) || Date.now()));
+        toast('Données restaurées ✓ Réactive les notifications dans Réglages.', 6000);
+        location.hash = '#/'; render();
+      } catch (err) {
+        toast(err.message, 6000); btn.disabled = false; btn.textContent = 'Restaurer';
+      }
+    });
+  });
+}
+
+function backupSettings() {
+  const at = backupAt();
+  return `<section class="card"><h3>Sauvegarde en ligne</h3>
+    <p class="small">Une copie de tes données part sur ton serveur à chaque changement, <b>chiffrée sur ce téléphone</b> avec ton code de récupération : personne d'autre ne peut la lire. Avec le code, tu récupères tout sur une nouvelle installation.</p>
+    ${backupOn() ? `<p class="small">Active · dernière sauvegarde : <b>${at ? esc(fmtDateTime(new Date(at).toISOString())) : 'en attente'}</b></p>
+      <div class="row gap wrap"><button class="btn" data-act="backup-now">Sauvegarder maintenant</button><button class="btn" data-act="backup-code">Voir mon code</button><button class="btn ghost" data-act="backup-off">Désactiver</button></div>`
+      : `<div class="row gap wrap"><button class="btn primary" data-act="backup-on">Activer la sauvegarde en ligne</button><button class="btn" data-act="backup-restore">Restaurer avec mon code</button></div>`}
+    <p class="small muted">Les captures de tickets restent sur le téléphone (trop lourdes) ; tous les chiffres sont sauvegardés.</p></section>`;
+}
+
+const serverSettings = () => `<section class="card"><h3>Ton serveur Piton</h3>
+    <p class="small muted">Sert aux notifications et à la sauvegarde en ligne.</p>
+    <label class="small">Adresse du serveur<input data-input="push-server" value="${esc(pushServer())}" placeholder="https://piton-notifs.….workers.dev"></label></section>`;
 
 // ---------------- Écrans ----------------
 const views = {};
@@ -450,7 +591,8 @@ views.home = () => {
       <div class="right"><span class="lbl">Engagé</span><div>${fmtMoney(exposed, S.settings.currency)}</div></div>
     </section>${listBookmakers(S).length ? `<a class="card row between bm-link" href="#/books"><span>Chez tes bookmakers</span><b>${fmtMoney(allAccounts(S).total.balance, S.settings.currency)} ›</b></a>` : ''}<p class="small muted">Seuls les paris rattachés à une montante sont comptés ici. Tes autres paris restent à part (« Hors montante »).</p>` : `<section class="card empty">
       <h2>Bienvenue</h2><p>Crée ta première bankroll pour commencer le suivi.</p>
-      <button class="btn primary" data-act="new-bankroll">Créer une bankroll</button></section>`}
+      <button class="btn primary" data-act="new-bankroll">Créer une bankroll</button>
+      <button class="btn ghost" data-act="backup-restore">J'ai un code de récupération</button></section>`}
     ${alerts.length ? `<h3>Alertes</h3><div class="list">${alerts.map((a) => `<div class="alert a-${a.level}">${a.html}</div>`).join('')}</div>` : ''}
     ${act.length ? `<h3>Bankrolls actives</h3>${cards}` : ''}
     ${open.length ? `<h3>Tickets en cours</h3><div class="list">${open.map(ticketRow).join('')}</div>` : ''}
@@ -848,8 +990,11 @@ views.history = () => {
 };
 
 views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a><h1>Réglages</h1></header>
-  <section class="card"><h3>Sauvegarde</h3>
-    <p class="small muted">Tes données sont uniquement sur ce téléphone. Exporte régulièrement une sauvegarde (Fichiers / iCloud Drive).</p>
+  ${serverSettings()}
+  ${backupSettings()}
+  ${pushSettings()}
+  <section class="card"><h3>Sauvegarde dans un fichier</h3>
+    <p class="small muted">${backupOn() ? 'En plus de la sauvegarde en ligne, tu peux garder un fichier (avec les captures) dans Fichiers / iCloud Drive.' : 'Sans sauvegarde en ligne, tes données ne sont que sur ce téléphone : exporte régulièrement un fichier (Fichiers / iCloud Drive).'}</p>
     <div class="row gap wrap"><button class="btn primary" data-act="export">Exporter (avec captures)</button><button class="btn" data-act="export-light">Exporter (sans captures)</button>
     <button class="btn" data-act="export-csv">Exporter pour Excel (CSV)</button>
     <label class="btn">Importer une sauvegarde<input type="file" accept="application/json,.json" hidden data-input="import"></label></div>
@@ -858,7 +1003,6 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
     <p class="small">Quand Piton est ouvert, il cherche les matchs de tes tickets en cours (foot, basket, hockey, tennis, rugby…) et te propose le résultat. Tu confirmes toujours toi-même.</p>
     <p class="small muted">Source : ESPN (publique, non officielle : elle peut changer sans prévenir). Seuls les noms des matchs sont recherchés ; rien sur toi n'est envoyé.</p>
     <button class="btn" data-act="toggle-scores">${scoresOn() ? 'Désactiver' : 'Activer'} le suivi</button></section>
-  ${pushSettings()}
   <section class="card"><h3>Devise par défaut</h3>
     <select data-input="currency"><option value="€" ${S.settings.currency === '€' ? 'selected' : ''}>Euro (€)</option><option value="$" ${S.settings.currency === '$' ? 'selected' : ''}>Dollar ($)</option></select></section>
   <section class="card"><h3>Installer sur l'écran d'accueil</h3>
@@ -871,7 +1015,7 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
-  <p class="small muted center">Piton v1.2 · usage personnel</p>`;
+  <p class="small muted center">Piton v1.3 · usage personnel</p>`;
 
 // ---------------- Bookmakers ----------------
 /** Champ « chez quel bookmaker » pour un mouvement d'argent d'une montante. */
@@ -1438,6 +1582,15 @@ document.addEventListener('click', async (e) => {
       toast('Ce match est écarté. Piton cherche un autre match…', 2500); render(); await refreshScores({ force: true }); break;
     }
     case 'score-unreject': { const s = tk(id).selections[Number(el.dataset.i)]; delete s.espnReject; liveScores.delete(id); await persist(); render(); await refreshScores({ force: true }); break; }
+    case 'backup-on': enableBackup(); break;
+    case 'backup-now': await backupNow({ quiet: false }); render(); break;
+    case 'backup-code': showCodeSheet(); break;
+    case 'backup-restore': restoreSheet(); break;
+    case 'backup-off': {
+      const ok = await confirmSheet({ title: 'Désactiver la sauvegarde en ligne ?', body: '<p>Plus rien ne sera envoyé. La dernière copie reste sur ton serveur, chiffrée : garde ton code si tu veux pouvoir la récupérer.</p>', ok: 'Désactiver', danger: true });
+      if (!ok) return;
+      delete S.settings.backupCode; delete S.settings.backupId; localStorage.removeItem('piton-backup-at'); await persist(); render(); break;
+    }
     case 'push-on': enablePush(); break;
     case 'push-off': disablePush(); break;
     case 'push-test': try { const r = await pushApi('/test', {}); toast(r.devices ? 'Test envoyé : la notification arrive dans quelques secondes.' : 'Aucun appareil inscrit : réactive les notifications.', 5000); } catch (e) { toast(`Échec : ${e.message}`, 5000); } break;
@@ -1483,7 +1636,7 @@ document.addEventListener('change', async (e) => {
     inp.value = '';
   }
   if (inp?.dataset.input === 'currency') { S.settings.currency = inp.value; await persist(); }
-  if (inp?.dataset.input === 'push-server') { const v = inp.value.trim(); if (v && !/^https:\/\//.test(v)) { toast('L\'adresse doit commencer par https://'); return; } S.settings.pushServer = v; await persist(); toast('Adresse enregistrée.'); }
+  if (inp?.dataset.input === 'push-server') { const v = inp.value.trim(); if (v && !okServer(v)) { toast('L\'adresse doit commencer par https://'); return; } S.settings.pushServer = v; await persist(); toast('Adresse enregistrée.'); }
   if (e.target.closest('#hist-form')) {
     const f = new FormData($('#hist-form'));
     histFilter = { ...histFilter, ...Object.fromEntries(f.entries()) }; render();
@@ -1506,7 +1659,7 @@ window.addEventListener('hashchange', () => { closeSheet(); render(); window.scr
   render();
   refreshScores({ force: true });
   setInterval(() => { if (document.visibilityState === 'visible') refreshScores(); }, 60e3);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshScores(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshScores(); else { clearTimeout(backupTimer); backupNow(); } });
   if (new URLSearchParams(location.hash.split('?')[1] || '').get('shared')) checkSharedFiles();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('./sw.js').catch(() => {});

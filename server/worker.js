@@ -3,15 +3,16 @@
 // quand un résultat est connu. Il ne règle rien : c'est toujours toi qui confirmes dans Piton.
 //
 // Stockage (KV « PITON ») : owner (jeton de ton téléphone), vapid (clés d'envoi), subs (appareils),
-// watch (tickets surveillés), sent (messages déjà envoyés), inbox (messages en attente de lecture).
+// watch (tickets surveillés), sent (messages déjà envoyés), inbox (messages en attente de lecture),
+// bk:<id> (sauvegardes chiffrées sur le téléphone : illisibles ici, l'identifiant vient du code de récupération).
 import { boardsNeeded, boardUrl, parseScoreboard, computeMessages, pruneSent, newVapidKeys, sendPush } from './notify.js';
 
 const SUBJECT = 'https://ezcomm03.github.io/Piton/'; // contact VAPID : l'adresse de l'appli
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'content-type, x-piton-token',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+  'Access-Control-Allow-Headers': 'content-type, x-piton-token, x-piton-backup',
   'Access-Control-Max-Age': '86400',
 };
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json', ...CORS } });
@@ -22,13 +23,25 @@ async function vapid(env) {
   return v;
 }
 
-/** Le premier téléphone qui s'inscrit devient le propriétaire : les autres sont refusés. */
+const MAX_BACKUP = 5 * 1024 * 1024; // 5 Mo
+const MAX_BACKUPS = 5;
+const backupId = (req) => { const id = req.headers.get('x-piton-backup') || ''; return /^[0-9a-f]{64}$/.test(id) ? id : null; };
+
+/**
+ * Le premier téléphone qui s'inscrit devient le propriétaire : les autres sont refusés.
+ * Exception : un téléphone qui prouve avoir le code de récupération (sa sauvegarde existe ici)
+ * peut reprendre la place, par exemple après une réinstallation de Piton.
+ */
 async function authorize(req, env, { claim = false } = {}) {
   const token = req.headers.get('x-piton-token') || '';
   if (token.length < 20) return false;
   const owner = await env.PITON.get('owner');
-  if (!owner) { if (!claim) return false; await env.PITON.put('owner', token); return true; }
-  return owner === token;
+  if (owner === token) return true;
+  if (!claim) return false;
+  const id = backupId(req);
+  if (owner && !(id && (await env.PITON.get(`bk:${id}`)))) return false;
+  await env.PITON.put('owner', token);
+  return true;
 }
 
 async function notifyAll(env) {
@@ -84,6 +97,27 @@ export default {
           const subs = ((await env.PITON.get('subs', 'json')) || []).filter((s) => s.endpoint !== subscription.endpoint);
           await env.PITON.put('subs', JSON.stringify([...subs, subscription].slice(-5)));
           return json({ ok: true, devices: subs.length + 1 });
+        }
+        case 'PUT /backup': {
+          const id = backupId(req);
+          if (!id) return json({ error: 'Identifiant de sauvegarde invalide' }, 400);
+          const body = await req.text();
+          if (body.length > MAX_BACKUP) return json({ error: 'Sauvegarde trop lourde' }, 413);
+          let blob; try { blob = JSON.parse(body); } catch { return json({ error: 'Sauvegarde invalide' }, 400); }
+          if (blob?.v !== 1 || typeof blob.iv !== 'string' || typeof blob.data !== 'string') return json({ error: 'Sauvegarde invalide' }, 400);
+          if (!(await env.PITON.get(`bk:${id}`))) {
+            const { keys } = await env.PITON.list({ prefix: 'bk:' });
+            if (keys.length >= MAX_BACKUPS) return json({ error: 'Trop de sauvegardes sur ce serveur' }, 403);
+          }
+          await env.PITON.put(`bk:${id}`, body);
+          return json({ ok: true, at: Date.now() });
+        }
+        case 'GET /backup': {
+          const id = backupId(req);
+          if (!id) return json({ error: 'Identifiant de sauvegarde invalide' }, 400);
+          const body = await env.PITON.get(`bk:${id}`);
+          if (!body) return json({ error: 'Aucune sauvegarde pour ce code' }, 404);
+          return new Response(body, { headers: { 'content-type': 'application/json', ...CORS } });
         }
         case 'POST /watch': {
           if (!(await authorize(req, env))) return json({ error: 'Non autorisé' }, 403);
