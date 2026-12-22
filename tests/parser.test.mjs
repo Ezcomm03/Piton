@@ -60,3 +60,37 @@ test('incohérence mise × cote signalée', () => {
   assert.ok(r.notes.length > 0);
   assert.equal(r.confidence.potentialReturn, 'low');
 });
+
+const BETCLIC_LIVE = `Betclic
+Prêt à vibrer pour
+8,35€
+Simple
+CSM Universitatea Craiova
+; 1,67
+Vainqueur du match
+Gence BC 19 6 25
+CSM Universitatea Craiova 26 5 31
+Mise 5,00 €
+Gains possibles 8,35€
+22/12/2026 10:20`;
+
+test('Betclic en direct : basket, match retrouvé depuis le score', () => {
+  const r = parseTicketText(BETCLIC_LIVE);
+  assert.equal(r.fields.sport, 'Basketball');
+  assert.equal(r.fields.totalOdds, 1.67);
+  assert.equal(r.fields.potentialReturn, 8.35);
+  assert.deepEqual(r.selections, [{ event: 'Gence BC - CSM Universitatea Craiova', pick: 'CSM Universitatea Craiova', odds: 1.67, market: 'Résultat' }]);
+});
+
+test('virgules perdues par la lecture du téléphone', () => {
+  const r = parseTicketText(BETCLIC_LIVE.replace(/8,35€/g, '835€').replace('; 1,67', '; 167'));
+  assert.equal(r.fields.stake, 5);
+  assert.equal(r.fields.totalOdds, 1.67);
+  assert.equal(r.fields.potentialReturn, 8.35);
+  assert.ok(r.notes.some((n) => /Virgules retrouvées/.test(n)));
+  const r2 = parseTicketText('Winamax\nPSG - OM\nCote 167\nMise 10 €\nGains 16,70 €');
+  assert.equal(r2.fields.totalOdds, 1.67);
+  const ok = parseTicketText('Winamax\nPSG - OM 2,50\nMise 10 €\nGains 25 €');
+  assert.equal(ok.fields.totalOdds, 2.5); assert.equal(ok.fields.potentialReturn, 25);
+  assert.ok(!ok.notes.some((n) => /Virgules/.test(n)));
+});

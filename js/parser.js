@@ -14,8 +14,8 @@ export const BOOKMAKERS = [
 const SPORTS = [
   ['Football', /football|soccer|ligue\s*1|premier\s*league|liga\b|serie\s*a|bundesliga|champions\s*league|europa|buteur|mi-temps/i],
   ['Tennis', /tennis|atp|wta|set\b|jeux?\s*\(|roland|wimbledon|open\b/i],
-  ['Basketball', /basket|nba|euroleague|points?\s*\(/i],
-  ['Hockey', /hockey|nhl|lnh/i],
+  ['Basketball', /basket|nba|euroleague|eurocup|points?\s*\(|\bQ[1-4]\b|quart-temps|\b(?:BC|BK|KK)\b/],
+  ['Hockey', /hockey|nhl|lnh|\bHC\b/],
   ['Rugby', /rugby|top\s*14|six\s*nations/i],
   ['Football US', /nfl|touchdown/i],
   ['Baseball', /baseball|mlb/i],
@@ -47,10 +47,30 @@ export function parseNum(s) {
 
 const AMOUNT = '(\\d{1,3}(?:[\\s\\u00a0.]\\d{3})*(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?)';
 
-function findAmountAfter(text, labelRe) {
+function findAmountAfter(text, labelRe, raw) {
   const re = new RegExp(`(?:${labelRe.source})[^\\d\\n]{0,25}${AMOUNT}\\s*(?:€|eur|\\$)?`, 'i');
   const m = text.match(re);
+  if (raw && m) raw.whole = !/[.,]\d{1,2}$/.test(m[1].trim());
   return m ? parseNum(m[1]) : NaN;
+}
+
+/**
+ * La lecture du téléphone perd parfois la virgule (polices en italique gras) : « 1,67 » devient « 167 »,
+ * « 8,35 € » devient « 835 € ». On retrouve la bonne échelle avec mise × cote ≈ gains.
+ * @returns {{stake, total, ret, fixed}|null}
+ */
+export function fixLostCommas({ stake, total, ret, stakeWhole, totalWhole, retWhole, oddsTokens = [] }) {
+  const scales = (v, whole) => (v > 0 ? (whole ? [1, 0.1, 0.01] : [1]) : [NaN]);
+  const totals = total > 1 ? scales(total, totalWhole).map((s) => total * s) : oddsTokens.flatMap((t) => [t / 100, t / 10]);
+  let best = null;
+  for (const s of scales(stake, stakeWhole)) for (const t of totals) for (const r of scales(ret, retWhole)) {
+    const st = stake * s; const rt = ret * r;
+    if (!(st > 0 && t > 1 && t < 1000 && rt > 0)) continue;
+    if (Math.abs(st * t - rt) / rt > 0.02) continue;
+    const changes = (s !== 1) + (t !== total) + (r !== 1);
+    if (!best || changes < best.changes) best = { stake: st, total: Math.round(t * 100) / 100, ret: Math.round(rt * 100) / 100, changes };
+  }
+  return best && best.changes ? { ...best, fixed: true } : null;
 }
 
 /**
@@ -79,15 +99,16 @@ export function parseTicketText(raw) {
   conf.market = market ? 'low' : 'missing';
 
   // Mise
-  let stake = findAmountAfter(text, /mise(?:\s*totale)?|montant\s*mis[ée]?|stake|wager|mont(?:ant)?\s*pari[ée]/);
+  const rawS = {}; const rawR = {}; const rawT = {};
+  let stake = findAmountAfter(text, /mise(?:\s*totale)?|montant\s*mis[ée]?|stake|wager|mont(?:ant)?\s*pari[ée]/, rawS);
   conf.stake = stake > 0 ? 'high' : 'missing';
 
   // Gain / retour potentiel
-  let ret = findAmountAfter(text, /gains?\s*potentiels?|retour\s*potentiel|gain\s*possible|gains?\s*[àa]\s*venir|paiement\s*potentiel|to\s*win|potential\s*(?:return|payout)|payout|gains?/);
+  let ret = findAmountAfter(text, /gains?\s*potentiels?|retour\s*potentiel|gain\s*possible|gains?\s*[àa]\s*venir|paiement\s*potentiel|to\s*win|potential\s*(?:return|payout)|payout|gains?/, rawR);
   conf.potentialReturn = ret > 0 ? 'high' : 'missing';
 
   // Cote totale
-  let total = findAmountAfter(text, /cote\s*totale|cote\s*combin[ée]e|cote\s*globale|total\s*odds|cotes?/);
+  let total = findAmountAfter(text, /cote\s*totale|cote\s*combin[ée]e|cote\s*globale|total\s*odds|cotes?/, rawT);
   if (!(total > 1)) total = NaN;
   conf.totalOdds = total > 1 ? 'high' : 'missing';
 
@@ -114,6 +135,19 @@ export function parseTicketText(raw) {
     selections.push({ event: `${m[1].trim()} - ${m[2].trim()}`, pick: pickLine || '', odds: odds > 1 ? odds : 0, market });
   });
 
+  // Pas de ligne « A - B » : deux lignes de score en direct (« Gence BC 19 6 25 »)
+  if (!selections.length) {
+    const scoreRe = /^([A-Za-zÀ-ÿ][^\d|]{1,45}?)\s+\d{1,3}(?:\s+\d{1,3}){0,6}$/;
+    for (let i = 0; i < lines.length - 1; i++) {
+      const a = lines[i].match(scoreRe); const b = lines[i + 1].match(scoreRe);
+      if (!a || !b || /mise|gain|cote|total/i.test(a[1] + b[1])) continue;
+      const home = a[1].trim(); const away = b[1].trim();
+      const pick = lines.find((l, j) => j !== i && j !== i + 1 && (l === home || l === away)) || '';
+      selections.push({ event: `${home} - ${away}`, pick, odds: 0, market });
+      break;
+    }
+  }
+
   // Si pas de cote totale mais des cotes de sélection : produit
   if (!(total > 1) && selections.length && selections.every((s) => s.odds > 1)) {
     total = Math.round(selections.reduce((a, s) => a * s.odds, 1) * 100) / 100;
@@ -121,8 +155,20 @@ export function parseTicketText(raw) {
   }
   // Dernier recours : une cote isolée dans le texte
   if (!(total > 1)) {
-    const all = [...text.matchAll(/(?:^|\s)@?\s*(\d{1,2}[.,]\d{2})(?=\s|$)/g)].map((m) => parseNum(m[1])).filter((v) => v > 1 && v < 50);
+    const oddsText = lines.filter((l) => !/mise|gain|retour|potentiel|€|\$|stake|payout/i.test(l)).join('\n');
+    const all = [...oddsText.matchAll(/(?:^|\s)@?\s*(\d{1,2}[.,]\d{2})(?=\s|$)/g)].map((m) => parseNum(m[1])).filter((v) => v > 1 && v < 50);
     if (all.length === 1) { total = all[0]; conf.totalOdds = 'low'; }
+  }
+
+  // Virgules perdues à la lecture
+  {
+    const oddsTokens = [...text.matchAll(/(?:^|[\s;:@|])(\d{3,4})(?=\s*$|\s+[^\d€$:/])/gm)].map((m) => Number(m[1])).filter((n) => n >= 101 && n <= 9999);
+    const fix = fixLostCommas({ stake, total, ret, stakeWhole: rawS.whole, totalWhole: rawT.whole, retWhole: rawR.whole, oddsTokens });
+    if (fix) {
+      stake = fix.stake; total = fix.total; ret = fix.ret;
+      conf.stake = conf.stake === 'high' ? 'low' : conf.stake; conf.totalOdds = 'low'; conf.potentialReturn = 'low';
+      notes.push('Virgules retrouvées par le calcul (mise × cote = gains) : vérifie les montants.');
+    }
   }
 
   // Cohérence mise × cote ≈ retour
@@ -136,6 +182,8 @@ export function parseTicketText(raw) {
       conf.potentialReturn = 'low'; conf.totalOdds = 'low';
     }
   }
+
+  if (selections.length === 1 && !(selections[0].odds > 1) && total > 1) selections[0].odds = total;
 
   // Référence
   const refM = text.match(/(?:r[ée]f(?:[ée]rence)?|ticket|n[°o]|id|code)\s*[:#n°.]*\s*([A-Z0-9][A-Z0-9-]{5,})/i);
