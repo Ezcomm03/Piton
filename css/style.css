@@ -175,3 +175,7 @@ table.stats td.k { white-space: normal; font-weight: 600; }
 .bm-tabs a.on { border-color: var(--accent); background: var(--card2); }
 .bm-tabs a.on small { color: var(--accent); }
 a.bm-link { color: var(--text); text-decoration: none; align-items: center; }
+.live { color: var(--red); font-weight: 600; }
+.proposal { border: 1px solid var(--accent); }
+.proposal .btn { width: 100%; margin-top: 8px; }
+h3 .btn.small { float: right; text-transform: none; letter-spacing: 0; }

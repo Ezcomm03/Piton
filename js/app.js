@@ -9,6 +9,7 @@ import { parseTicketText } from './parser.js';
 import { planOf, nextAction, projectToGoal, dashboardStats, DEFAULT_PLAN } from './plan.js';
 import { filterTickets, computeStats, summary, settledDate, ticketsCSV, transactionsCSV } from './stats.js';
 import { listBookmakers, allAccounts, bmKey, adjustmentTx } from './books.js';
+import { checkTicket, splitEvent, wentLong } from './scores.js';
 import * as db from './db.js';
 
 // ---------------- État ----------------
@@ -239,7 +240,8 @@ function ticketRow(t) {
   const b = bk(t.bankrollId);
   return `<a class="item" href="#/t/${t.id}">
     <div class="grow"><div class="item-title">${esc(ticketTitle(t))}</div>
-    <div class="muted small">${esc(b ? b.name : 'Hors montante')} · ${esc(t.bookmaker || '—')} · ${isSettled(t.status) && t.settledAt ? `réglé ${fmtDate(t.settledAt)}` : fmtDate(t.eventDate || t.createdAt)}</div></div>
+    <div class="muted small">${esc(b ? b.name : 'Hors montante')} · ${esc(t.bookmaker || '—')} · ${isSettled(t.status) && t.settledAt ? `réglé ${fmtDate(t.settledAt)}` : fmtDate(t.eventDate || t.createdAt)}</div>
+    ${liveBadge(t)}</div>
     <div class="right"><div>${money(t.stake, b)} <span class="muted small">@ ${totalOdds(t) || '—'}</span></div>${statusChip(t.status)}</div></a>`;
 }
 
@@ -248,10 +250,14 @@ function alertsFor() {
   const now = Date.now();
   for (const t of S.tickets) {
     if (t.status === TICKET_STATUS.REVIEW) out.push({ level: 'blue', html: `<a href="#/t/${t.id}">Résultat à vérifier — ${esc(ticketTitle(t))}</a>` });
-    else if (t.status === TICKET_STATUS.PENDING && t.eventDate) {
+    else if (t.status === TICKET_STATUS.PENDING && t.eventDate && !liveScores.get(t.id)?.results.some((x) => x.game)) {
       const ev = new Date(t.eventDate).getTime();
       if (ev && now - ev > 3 * 3600e3) out.push({ level: 'blue', html: `<a href="#/t/${t.id}">Événement probablement terminé — indique le résultat affiché par ${esc(t.bookmaker || 'le bookmaker')} : ${esc(ticketTitle(t))}</a>` });
     }
+  }
+  for (const t of S.tickets) {
+    const p = liveScores.get(t.id)?.proposal;
+    if (p?.status && t.status === TICKET_STATUS.PENDING) out.push({ level: p.status === 'won' ? 'green' : 'blue', html: `<a href="#/t/${t.id}">Résultat trouvé — ${esc(ticketTitle(t))} : ${OUT_LABEL[p.status]} ? Touche pour confirmer</a>` });
   }
   for (const b of activeBankrolls()) {
     const a = nextAction(b, S.transactions, S.tickets);
@@ -260,6 +266,76 @@ function alertsFor() {
   }
   return out;
 }
+
+// ---------------- Scores en direct (ESPN) ----------------
+const liveScores = new Map(); // ticketId -> { results, proposal, at }
+let lastScoreRun = 0; let scoreRunning = false;
+const scoresOn = () => S.settings.autoScores !== false;
+
+/** Cherche les scores des tickets en cours. Ne règle rien : propose seulement. */
+async function refreshScores({ force = false } = {}) {
+  if (!scoresOn() || scoreRunning || !navigator.onLine) return;
+  if (!force && Date.now() - lastScoreRun < 60e3) return;
+  scoreRunning = true; lastScoreRun = Date.now();
+  try {
+    const limit = Date.now() - 10 * 864e5;
+    const list = S.tickets.filter((t) => t.status === TICKET_STATUS.PENDING && (t.selections || []).length
+      && new Date(t.eventDate || t.createdAt || 0).getTime() > limit);
+    let linked = false;
+    for (const t of list) {
+      const r = await checkTicket(t);
+      r.results.forEach((x, i) => { const s = t.selections[i]; if (x.link && !s.espn) { s.espn = x.link; linked = true; } });
+      liveScores.set(t.id, { ...r, at: Date.now() });
+    }
+    if (linked) await persist();
+    // On ne redessine pas sous les doigts de l'utilisateur (formulaire ou feuille ouverte).
+    if (!draft && $('#sheet').hidden) render();
+  } finally { scoreRunning = false; }
+}
+
+const OUT_LABEL = { won: 'gagné', lost: 'perdu', void: 'remboursé', review: 'à vérifier' };
+function scoreText(x) {
+  const g = x.game; if (!g) return '';
+  const [na, nb] = splitEvent(x.sel.event) || [g.home.names[0], g.away.names[0]];
+  const A = x.flip ? g.away : g.home; const B = x.flip ? g.home : g.away;
+  const sc = g.sport === 'tennis'
+    ? A.sets.map((v, i) => `${v}-${B.sets[i] ?? ''}`).join(' ')
+    : A.score != null ? `${A.score} - ${B.score}` : '';
+  return `${esc(na)} ${sc ? `<b>${sc}</b>` : 'vs'} ${esc(nb)}`;
+}
+function stateText(g) {
+  if (!g) return '';
+  if (/POSTPONED|CANCEL|ABANDON|SUSPEND/i.test(g.statusName)) return '<span class="warn">Reporté / annulé</span>';
+  if (g.state === 'in') return `<span class="live">● ${esc(g.detail || 'En cours')}</span>`;
+  if (g.completed) return `Terminé${wentLong(g) ? ` (${esc(g.detail)})` : ''}`;
+  return `À venir · ${fmtDateTime(g.date)}`;
+}
+/** Petit badge sur les lignes de tickets. */
+function liveBadge(t) {
+  const L = liveScores.get(t.id); if (!L || isSettled(t.status)) return '';
+  const r = L.results.find((x) => x.game);
+  if (!r) return '';
+  if (L.proposal.status) return `<div class="small pos">Résultat trouvé : ${OUT_LABEL[L.proposal.status]} ?</div>`;
+  if (r.game.state === 'in') return `<div class="small live">● ${scoreText(r)} · ${esc(r.game.detail)}</div>`;
+  return '';
+}
+/** Section « Score » de la page d'un ticket. */
+function scoreSection(t) {
+  if (!scoreVisible(t)) return '';
+  const L = liveScores.get(t.id);
+  if (!L) return `<h3>Score</h3><p class="small muted">Recherche du match…</p>`;
+  const rows = L.results.map((x, i) => `<div class="item"><div class="grow"><div>${x.game ? scoreText(x) : esc(x.sel.event || '—')}</div>
+      <div class="small muted">${x.game ? `${stateText(x.game)} · ${esc(x.game.leagueName || '')}` : esc(x.why || '')}${x.game && x.game.completed ? ` · ta sélection : <b>${x.outcome ? OUT_LABEL[x.outcome] : `à vérifier (${esc(x.why || '')})`}</b>` : ''}</div></div>
+      ${x.game ? `<button class="btn small ghost" data-act="score-reject" data-id="${t.id}" data-i="${i}" title="Ce n'est pas le bon match">✕</button>` : (x.sel.espnReject || []).length ? `<button class="btn small ghost" data-act="score-unreject" data-id="${t.id}" data-i="${i}">Remettre</button>` : ''}</div>`).join('');
+  const p = L.proposal;
+  const box = p.status ? `<section class="card proposal">
+      <div><b>Résultat trouvé : ${OUT_LABEL[p.status]}</b>${p.why ? `<div class="small muted">${esc(p.why)}</div>` : ''}</div>
+      <p class="small muted">Vérifie que c'est bien ce qu'affiche ${esc(t.bookmaker || 'ton bookmaker')}, puis confirme. Rien n'est enregistré sans toi.</p>
+      <button class="btn primary" data-act="settle" data-id="${t.id}" data-s="${p.status}">Confirmer : ${OUT_LABEL[p.status]}</button></section>` : '';
+  return `<h3>Score <button class="btn small ghost" data-act="score-refresh" data-id="${t.id}">Actualiser</button></h3>${box}<div class="list">${rows}</div>
+    <p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.</p>`;
+}
+const scoreVisible = (t) => scoresOn() && !isSettled(t.status) && (t.selections || []).length > 0;
 
 // ---------------- Écrans ----------------
 const views = {};
@@ -564,6 +640,7 @@ async function saveDraft(form) {
   const txs = b ? [makeTx(b.id, TX.STAKE, ticket.stake, { ticketId: ticket.id })] : [];
   await commit(txs, 'ticket_ajouté', { ticketId: ticket.id, bankrollId: ticket.bankrollId, summary: `${ticketTitle(ticket)} — mise ${ticket.stake}, cote ${ticket.totalOdds}` });
   toast(b ? `Ticket enregistré dans ${b.name}.` : 'Ticket gardé dans l\'historique (sans montante).');
+  setTimeout(() => refreshScores({ force: true }), 800);
   draft = null;
   if (scanQueue.length) { render(); nextInQueue(); } else location.hash = `#/t/${ticket.id}`;
 }
@@ -586,6 +663,7 @@ views.ticket = (id) => {
       ${t.competition ? `<div><span class="lbl">Compétition</span>${esc(t.competition)}</div>` : ''}
     </section>
     ${(t.selections || []).length ? `<h3>Sélections</h3><div class="list">${t.selections.map((s) => `<div class="item"><div class="grow"><div class="item-title">${esc(s.event || '—')}</div><div class="muted small">${esc([s.market, s.pick].filter(Boolean).join(' · '))}</div></div><div>${s.odds || ''}</div></div>`).join('')}</div>` : ''}
+    ${scoreSection(t)}
     <h3>Résultat</h3>
     <p class="small muted">Indique le statut affiché par ${esc(t.bookmaker || 'le bookmaker')}. Si tu n'es pas sûr, choisis « À vérifier » : rien ne sera compté.</p>
     <div class="settle">
@@ -705,6 +783,10 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
     <button class="btn" data-act="export-csv">Exporter pour Excel (CSV)</button>
     <label class="btn">Importer une sauvegarde<input type="file" accept="application/json,.json" hidden data-input="import"></label></div>
     <p class="small muted" id="persist-status"></p></section>
+  <section class="card"><h3>Suivi automatique des scores</h3>
+    <p class="small">Quand Piton est ouvert, il cherche les matchs de tes tickets en cours (foot, basket, hockey, tennis, rugby…) et te propose le résultat. Tu confirmes toujours toi-même.</p>
+    <p class="small muted">Source : ESPN (publique, non officielle : elle peut changer sans prévenir). Seuls les noms des matchs sont recherchés ; rien sur toi n'est envoyé.</p>
+    <button class="btn" data-act="toggle-scores">${scoresOn() ? 'Désactiver' : 'Activer'} le suivi</button></section>
   <section class="card"><h3>Devise par défaut</h3>
     <select data-input="currency"><option value="€" ${S.settings.currency === '€' ? 'selected' : ''}>Euro (€)</option><option value="$" ${S.settings.currency === '$' ? 'selected' : ''}>Dollar ($)</option></select></section>
   <section class="card"><h3>Installer sur l'écran d'accueil</h3>
@@ -713,11 +795,11 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
     <ul class="small">
       <li>Piton ne place jamais de pari et ne fait jamais de retrait à ta place.</li>
       <li>Lecture des captures sur l'appareil : vérifie toujours les champs surlignés.</li>
-      <li>Pas encore de suivi automatique des scores ni de notifications push (il faut un serveur et une API sportive : prochaine étape). En attendant, tu indiques le résultat affiché par le bookmaker.</li>
+      <li>Les scores sont suivis quand Piton est ouvert ; pas encore de notifications quand il est fermé (il faut un petit serveur : prochaine étape).</li>
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
-  <p class="small muted center">Piton v1.1 · usage personnel</p>`;
+  <p class="small muted center">Piton v1.2 · usage personnel</p>`;
 
 // ---------------- Bookmakers ----------------
 /** Champ « chez quel bookmaker » pour un mouvement d'argent d'une montante. */
@@ -1276,6 +1358,15 @@ document.addEventListener('click', async (e) => {
     }
     case 'hist-tab': histFilter.tab = el.dataset.tab; render(); break;
     case 'bm-add': bmAddSheet(); break;
+    case 'score-refresh': toast('Recherche des scores…', 1500); await refreshScores({ force: true }); break;
+    case 'score-reject': {
+      const t = tk(id); const s = t.selections[Number(el.dataset.i)]; const x = liveScores.get(id)?.results[Number(el.dataset.i)];
+      if (x?.game) s.espnReject = [...(s.espnReject || []), x.game.id];
+      delete s.espn; liveScores.delete(id); await persist();
+      toast('Ce match est écarté. Piton cherche un autre match…', 2500); render(); await refreshScores({ force: true }); break;
+    }
+    case 'score-unreject': { const s = tk(id).selections[Number(el.dataset.i)]; delete s.espnReject; liveScores.delete(id); await persist(); render(); await refreshScores({ force: true }); break; }
+    case 'toggle-scores': S.settings.autoScores = !scoresOn(); await persist(); render(); if (scoresOn()) refreshScores({ force: true }); break;
     case 'bm-real': bmRealSheet(el.dataset.k); break;
     case 'bm-move': bmMoveSheet(el.dataset.k, el.dataset.type); break;
     case 'bm-history': histFilter = { ...histFilter, bm: el.dataset.name, tab: 'tickets' }; location.hash = '#/history'; break;
@@ -1337,6 +1428,9 @@ window.addEventListener('hashchange', () => { closeSheet(); render(); window.scr
   S = await db.loadState();
   db.requestPersist();
   render();
+  refreshScores({ force: true });
+  setInterval(() => { if (document.visibilityState === 'visible') refreshScores(); }, 60e3);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshScores(); });
   if (new URLSearchParams(location.hash.split('?')[1] || '').get('shared')) checkSharedFiles();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
