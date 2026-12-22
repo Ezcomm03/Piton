@@ -6,7 +6,7 @@ import {
   reverseTicketTxs, restakeTxs, fmtMoney,
 } from './engine.js';
 import { parseTicketText } from './parser.js';
-import { planOf, nextAction, projectToGoal, dashboardStats, autoSplit, DEFAULT_PLAN } from './plan.js';
+import { planOf, nextAction, projectToGoal, dashboardStats, DEFAULT_PLAN } from './plan.js';
 import * as db from './db.js';
 
 // ---------------- État ----------------
@@ -101,10 +101,10 @@ const modeChip = (b) => `<span class="chip">${modeName(b)}</span>`;
 const pct = (p) => (p * 100 < 0.01 ? 'moins de 0,01 %' : `${(p * 100).toLocaleString('fr-FR', { maximumFractionDigits: p * 100 < 1 ? 2 : 0 })} %`);
 
 /** Carte « Où j'en suis » : ce que dit le plan, maintenant. */
-function nowCard(b, { compact = false } = {}) {
+function nowCard(b) {
   const a = nextAction(b, S.transactions, S.tickets);
   const st = computeBankroll(b, S.transactions, S.tickets);
-  const plan = planOf(b);
+  const odds = planOf(b).targetOdds;
   let body = ''; let btn = '';
   switch (a.kind) {
     case 'open':
@@ -112,45 +112,57 @@ function nowCard(b, { compact = false } = {}) {
         <div><b>${money(a.stake, b)}</b> joués · retour possible <b>${money(a.potential, b)}</b>${a.count > 1 ? ` · ${a.count} tickets` : ''}</div>`;
       btn = `<a class="btn small" href="#/t/${a.ticket.id}">Indiquer le résultat</a>`;
       break;
-    case 'withdraw':
-      body = `${a.lastWon ? `<div class="now-title">Palier ${a.lastWon.step} gagné ✓</div>` : `<div class="now-title">Palier ${a.step}</div>`}
+    case 'withdraw': {
+      const why = {
+        recover: 'Relais : ta cagnotte a doublé. Tu récupères d\'abord l\'argent sorti de ta poche.',
+        secure: 'Relais : ta cagnotte a doublé depuis le dernier relais. Tu mets la moitié du gain de côté.',
+        goal: 'Tu as de quoi finir ton objectif : retire ce qu\'il manque.',
+      }[a.reason];
+      body = `<div class="now-title">${a.lastWon ? `Palier ${a.lastWon.step} gagné ✓ · ` : ''}Relais</div>
+        <p class="small">${why}</p>
         <div class="now-steps">
           <div><span class="lbl">Tu as</span><b>${money(a.available, b)}</b></div>
           <div class="arrow">→</div>
           <div><span class="lbl">Retire</span><b class="pos">${money(a.withdraw, b)}</b></div>
           <div class="arrow">→</div>
           <div><span class="lbl">Palier ${a.step} : rejoue</span><b>${money(a.stake, b)}</b></div>
-        </div>${a.note ? `<p class="small">${esc(a.note)}</p>` : ''}`;
+        </div>`;
       btn = `<button class="btn small primary" data-act="plan-withdraw" data-id="${b.id}" data-amount="${a.withdraw}">J'ai retiré ${money(a.withdraw, b)}</button>`;
       break;
-    case 'ready':
-      body = `<div class="now-title">Palier ${a.step} : mise prévue ${money(a.stake, b)}</div>
-        <div class="small muted">${a.note ? esc(a.note) : 'Joue seulement si un pari te convient. Une journée sans pari est normale.'}</div>`;
+    }
+    case 'ready': {
+      const n = a.nextRelayAt && a.stake > 0 && odds > 1 ? Math.max(1, Math.ceil(Math.log(a.nextRelayAt / a.stake) / Math.log(odds) - 1e-9)) : 0;
+      body = `<div class="now-title">Palier ${a.step} : rejoue ${money(a.stake, b)}</div>
+        ${a.nextRelayAt ? `<div class="small">Pas de retrait pour l'instant. Prochain relais quand ta cagnotte atteint <b>${money(a.nextRelayAt, b)}</b>${n ? ` (environ ${n} palier${n > 1 ? 's' : ''} gagné${n > 1 ? 's' : ''} à cote ${String(odds).replace('.', ',')})` : ''}.</div>` : ''}
+        <div class="small muted">Joue seulement si un pari te convient. Une journée sans pari est normale.</div>`;
       btn = `<a class="btn small" href="#/scan?b=${b.id}">Scanner le ticket</a>`;
+      break;
+    }
+    case 'free':
+      body = `<div class="now-title">Palier ${a.step} · cagnotte ${money(a.available, b)}</div>
+        <div class="small muted">Mode Manuel : tu décides de ta mise et du moment où tu retires.</div>`;
+      btn = `<a class="btn small" href="#/scan?b=${b.id}">Scanner le ticket</a><button class="btn small" data-act="withdraw" data-id="${b.id}">Retirer</button>`;
       break;
     case 'lost':
       body = `<div class="now-title">Montante terminée</div><div class="small">Le dernier palier a été perdu. Ce que tu as retiré reste sécurisé (${money(st.secured, b)}). Tu peux faire une pause ou relancer une montante avec un dépôt.</div>`;
       btn = `<button class="btn small" data-act="deposit" data-id="${b.id}">Relancer avec un dépôt</button>`;
       break;
-    case 'no_plan':
-      body = `<div class="now-title">Palier ${a.step} : aucune mise prévue</div><div class="small muted">En mode Manuel, écris la mise de chaque palier dans ton plan.</div>`;
-      btn = `<button class="btn small" data-act="edit-bankroll" data-id="${b.id}">Compléter mon plan</button>`;
-      break;
     default: break;
   }
   let goalLine = '';
-  if (st.goal && !compact) {
-    const startStake = a.kind === 'open' ? a.stake : a.stake;
-    const proj = projectToGoal(b, S.transactions, S.tickets, startStake);
+  if (st.goal) {
+    const proj = projectToGoal(b, S.transactions, S.tickets);
+    let txt = '';
+    if (st.progress >= 1) txt = '<p class="small pos">Objectif atteint 🎉</p>';
+    else if (b.mode === 'semi') txt = '<p class="small muted">En mode Manuel, c\'est toi qui décides quand sécuriser.</p>';
+    else if (proj.reachable) {
+      txt = `<p class="small">Encore <b>${proj.paliers} paliers</b> gagnés d'affilée à cote ${String(proj.odds).replace('.', ',')} pour l'atteindre.</p>
+        <p class="small muted">Chances de tout gagner d'affilée : ${pct(proj.probability)} au mieux. Un seul palier perdu arrête la montante : c'est pour ça que Piton sécurise à chaque relais.</p>`;
+    } else if (proj.reason !== 'lost') txt = '<p class="small muted">Objectif trop loin pour être estimé (plus de 80 paliers).</p>';
     goalLine = `<div class="goal-line">
-      <div class="row between small"><span>Objectif ${money(st.goal, b)}</span><span><b>${money(st.progressValue, b)}</b> sécurisé</span></div>${progressBar(st.progress)}
-      ${st.progress >= 1 ? '<p class="small pos">Objectif atteint 🎉</p>' : proj.reachable
-        ? `<p class="small">Encore <b>${proj.paliers} paliers</b> gagnés d'affilée à cote ${String(proj.odds).replace('.', ',')} pour l'atteindre.</p>
-           <p class="small muted">Chances de tout gagner d'affilée : ${pct(proj.probability)} au mieux. Un seul palier perdu arrête la montante : c'est pour ça qu'on sécurise en route.</p>`
-        : proj.reason === 'no_stake' ? '' : '<p class="small muted">Objectif hors de portée avec ces réglages (plus de 60 paliers).</p>'}
-    </div>`;
+      <div class="row between small"><span>Objectif ${money(st.goal, b)}</span><span><b>${money(st.progressValue, b)}</b> sécurisé</span></div>${progressBar(st.progress)}${txt}</div>`;
   }
-  return `<section class="card now ${compact ? 'compact' : ''}">${compact ? '' : `<div class="lbl">Où j'en suis · ${esc(modeName(b))}${b.mode === 'full' ? ` (sécurise ${plan.securePct} % de chaque gain)` : ''}</div>`}
+  return `<section class="card now"><div class="lbl">Où j'en suis · ${esc(modeName(b))}</div>
     ${body}${btn ? `<div class="row gap mt">${btn}</div>` : ''}${goalLine}</section>`;
 }
 
@@ -158,11 +170,11 @@ function nowCard(b, { compact = false } = {}) {
 function dashboard(b) {
   const d = dashboardStats(b, S.transactions, S.tickets);
   const a = nextAction(b, S.transactions, S.tickets);
-  const proj = projectToGoal(b, S.transactions, S.tickets, a.stake);
+  const proj = projectToGoal(b, S.transactions, S.tickets);
   const cell = (label, value, cls = '') => `<div><span class="lbl">${label}</span><b class="${cls}">${value}</b></div>`;
   const stLabel = { won: '✓', lost: '✗', void: '↺', cashout: '€' };
   const past = d.history.slice(-8).map((r) => `<tr class="r-${r.status}"><td>${r.palier}</td><td>${money(r.stake, b)}</td><td>${r.odds || '—'}</td><td>${stLabel[r.status] || ''} ${money(r.ret, b)}</td><td class="pos">${r.withdrawn ? money(r.withdrawn, b) : '—'}</td></tr>`).join('');
-  const future = (a.kind === 'lost' || a.kind === 'no_plan') ? '' : proj.rows.slice(a.kind === 'open' ? 0 : 0, 4).map((r) => `<tr class="r-plan"><td>${r.palier}</td><td>${money(r.stake, b)}</td><td>${r.odds}</td><td>${money(r.ret, b)}</td><td>${money(r.withdraw, b)}</td></tr>`).join('');
+  const future = proj.rows.slice(0, 5).map((r) => `<tr class="r-plan${r.relay ? ' relay' : ''}"><td>${r.palier}</td><td>${money(r.stake, b)}</td><td>${r.odds}</td><td>${money(r.ret, b)}</td><td>${r.relay ? money(r.withdraw, b) : '—'}</td></tr>`).join('');
   return `<h3>Tableau de bord</h3>
     <section class="card dash">
       <div class="dash-title">Ma montante</div>
@@ -191,7 +203,7 @@ function dashboard(b) {
     </section>
     ${past || future ? `<h3>Paliers</h3><div class="card table-wrap"><table class="paliers">
       <thead><tr><th>Palier</th><th>Mise</th><th>Cote</th><th>Retour</th><th>Retiré</th></tr></thead>
-      <tbody>${past}${future ? `<tr class="sep"><td colspan="5">Prévu si gagné${b.mode === 'full' ? ` (cote ${String(proj.odds).replace('.', ',')})` : ''}</td></tr>${future}` : ''}</tbody></table></div>` : ''}`;
+      <tbody>${past}${future ? `<tr class="sep"><td colspan="5">Prévu si tout est gagné (cote ${String(proj.odds).replace('.', ',')})</td></tr>${future}` : ''}</tbody></table></div>` : ''}`;
 }
 
 function progressBar(p) {
@@ -225,8 +237,7 @@ function alertsFor() {
   }
   for (const b of activeBankrolls()) {
     const a = nextAction(b, S.transactions, S.tickets);
-    if (a.kind === 'withdraw') out.push({ level: 'green', html: `<a href="#/b/${b.id}">${esc(b.name)} — retire ${money(a.withdraw, b)} avant le palier ${a.step}</a>` });
-    if (a.kind === 'no_plan') out.push({ level: 'blue', html: `<a href="#/b/${b.id}">${esc(b.name)} — aucune mise prévue pour le palier ${a.step}</a>` });
+    if (a.kind === 'withdraw') out.push({ level: 'green', html: `<a href="#/b/${b.id}">${esc(b.name)} — relais : retire ${money(a.withdraw, b)} avant le palier ${a.step}</a>` });
     if (b.dueDate && new Date(b.dueDate) < new Date() ) out.push({ level: 'muted', html: `${esc(b.name)} — échéance dépassée (${fmtDate(b.dueDate)}).` });
   }
   return out;
@@ -240,10 +251,10 @@ function nextLine(b) {
   const a = nextAction(b, S.transactions, S.tickets);
   const txt = {
     open: () => `Palier ${a.step} en cours : ${money(a.stake, b)} joués`,
-    withdraw: () => `Retire <b class="pos">${money(a.withdraw, b)}</b> → palier ${a.step} : rejoue ${money(a.stake, b)}`,
-    ready: () => `Palier ${a.step} : mise prévue ${money(a.stake, b)}`,
+    withdraw: () => `Relais : retire <b class="pos">${money(a.withdraw, b)}</b> → palier ${a.step} : rejoue ${money(a.stake, b)}`,
+    ready: () => `Palier ${a.step} : rejoue ${money(a.stake, b)}${a.nextRelayAt ? ` · relais à ${money(a.nextRelayAt, b)}` : ''}`,
+    free: () => `Palier ${a.step} · cagnotte ${money(a.available, b)}`,
     lost: () => 'Montante terminée',
-    no_plan: () => `Palier ${a.step} : complète ton plan`,
   }[a.kind]();
   return `<div class="next-line">${txt}</div>`;
 }
@@ -448,10 +459,10 @@ function updateRisk() {
   const p = impliedProbability(odds);
   const plan = nextAction(b, S.transactions, S.tickets);
   let planLine = '';
-  if (!draft?.editId && (plan.kind === 'ready' || plan.kind === 'withdraw')) {
+  if (!draft?.editId && b.mode === 'full' && (plan.kind === 'ready' || plan.kind === 'withdraw')) {
     const same = Math.abs(plan.stake - v.stake) < 0.005;
-    planLine = `<div class="plan-line ${same ? 'ok' : 'diff'}">Palier ${plan.step} · mise prévue <b>${money(plan.stake, b)}</b>${v.stake > 0 ? (same ? ' ✓' : ` — ce ticket : ${money(v.stake, b)}`) : ''}</div>
-      ${plan.kind === 'withdraw' ? `<p class="small">Pense d'abord à retirer ${money(plan.withdraw, b)} (palier précédent gagné).</p>` : ''}`;
+    planLine = `<div class="plan-line ${same ? 'ok' : 'diff'}">Palier ${plan.step} · à rejouer <b>${money(plan.stake, b)}</b>${v.stake > 0 ? (same ? ' ✓' : ` — ce ticket : ${money(v.stake, b)}`) : ''}</div>
+      ${plan.kind === 'withdraw' ? `<p class="small">Pense d'abord à retirer ${money(plan.withdraw, b)} (relais).</p>` : ''}`;
   }
   box.innerHTML = `${planLine}<div class="row between"><b>Analyse</b>${signalChip(sig)}</div>
     <p class="small">${esc(sig.reason)}</p>
@@ -627,24 +638,22 @@ function bankrollForm(b) {
       <label>Bookmakers (séparés par des virgules)<input name="bookmakers" value="${esc((b?.bookmakers || []).join(', '))}" placeholder="Winamax, Betclic"></label>
       <div class="plan-box">
         <div class="seg" role="radiogroup" aria-label="Mode">
-          <label><input type="radio" name="mode" value="full" ${b?.mode !== 'semi' ? 'checked' : ''}><span>Full Auto<small>Piton calcule</small></span></label>
-          <label><input type="radio" name="mode" value="semi" ${b?.mode === 'semi' ? 'checked' : ''}><span>Manuel<small>je choisis mes mises</small></span></label>
+          <label><input type="radio" name="mode" value="full" ${b?.mode !== 'semi' ? 'checked' : ''}><span>Full Auto<small>Piton décide</small></span></label>
+          <label><input type="radio" name="mode" value="semi" ${b?.mode === 'semi' ? 'checked' : ''}><span>Manuel<small>je décide</small></span></label>
         </div>
         <div class="only-full">
-          <p class="small muted">Après chaque palier gagné, Piton te dit combien retirer et combien rejouer.</p>
-          <div class="grid2">
-            <label>Part du gain à sécuriser (%)<input name="securePct" inputmode="decimal" value="${p.securePct}"></label>
-            <label>Arrondir la mise rejouée à<select name="roundStep">${[[0.5, '0,50 €'], [1, '1 €'], [5, '5 €'], [10, '10 €']].map(([v, l]) => `<option value="${v}" ${Number(p.roundStep) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-            <label>Cote visée (pour estimer)<input name="targetOdds" inputmode="decimal" value="${String(p.targetOdds).replace('.', ',')}"></label>
-          </div>
+          <p class="small"><b>Stratégie des relais.</b> Tu rejoues tout, sans retrait, jusqu'à ce que ta cagnotte double. À ce moment-là (un relais), Piton te dit quoi retirer :</p>
+          <ul class="small">
+            <li>au 1er relais, tu récupères l'argent sorti de ta poche ;</li>
+            <li>aux suivants, tu mets de côté la moitié du gain fait depuis le relais d'avant ;</li>
+            <li>la mise rejouée est arrondie à l'euro.</li>
+          </ul>
+          <label>Cote que tu joues d'habitude (sert juste à estimer)<input name="targetOdds" inputmode="decimal" value="${String(p.targetOdds).replace('.', ',')}"></label>
           <p class="small muted" id="plan-example"></p>
         </div>
         <div class="only-semi">
-          <label>Mes mises, palier par palier (séparées par des virgules)<input name="manualStakes" inputmode="decimal" value="${esc((p.manualStakes || []).join(' ; '))}" placeholder="10 ; 12 ; 15 ; 20 ; 25"></label>
-          <p class="small muted">Après un palier gagné, Piton te dira de retirer tout ce qui dépasse la mise du palier suivant.</p>
-          <button type="button" class="btn small ghost" data-x="prefill">Pré-remplir avec le calcul auto</button>
+          <p class="small">Tu décides seul de tes mises, du moment où tu retires et de combien. Piton suit tout et tient le tableau de bord. Chaque mouvement d'argent te demande une validation.</p>
         </div>
-        <p class="small muted">En mode Manuel, chaque mouvement d'argent te demande aussi une validation.</p>
       </div>
       <details><summary>Limites de risque</summary>
         <div class="grid2">
@@ -656,25 +665,18 @@ function bankrollForm(b) {
     </form>`, (el) => {
     const form = el.querySelector('#b-form');
     const capital = () => num(form.initial?.value) || (b ? computeBankroll(b, S.transactions, S.tickets).available || b.initialCapital : 10);
-    const readPlan = () => ({
-      securePct: Math.min(100, Math.max(0, num(form.securePct.value))), roundStep: num(form.roundStep.value) || 1,
-      targetOdds: num(form.targetOdds.value) > 1 ? num(form.targetOdds.value) : 1.5,
-      manualStakes: form.manualStakes.value.split(/[;\n]+|,(?!\d)|\s{2,}/).map((x) => round2(num(x))).filter((x) => x > 0),
-    });
+    const readPlan = () => ({ targetOdds: num(form.targetOdds.value) > 1 ? num(form.targetOdds.value) : 1.5 });
     const sync = () => {
-      const mode = form.querySelector('[name=mode]:checked').value;
-      form.dataset.mode = mode;
-      const pl = readPlan(); const c = capital(); const o = pl.targetOdds;
-      const s1 = autoSplit(round2(c * o), c, pl);
-      el.querySelector('#plan-example').innerHTML = c > 0
-        ? `Exemple : palier 1 = ${money(c, b)} à cote ${String(o).replace('.', ',')} → ${money(c * o, b)}. Tu retires <b>${money(s1.withdraw, b)}</b> et tu rejoues <b>${money(s1.stake, b)}</b> au palier 2.` : '';
+      form.dataset.mode = form.querySelector('[name=mode]:checked').value;
+      const c = capital(); const o = readPlan().targetOdds; const goal = num(form.goal.value) || 2000;
+      const fake = { id: '_sim', goal, mode: 'full', plan: { targetOdds: o } };
+      const proj = projectToGoal(fake, [makeTx('_sim', TX.DEPOSIT, c)], []);
+      const relays = proj.rows.filter((r) => r.relay).slice(0, 3)
+        .map((r) => `palier ${r.palier} : retire ${money(r.withdraw, b)}`).join(' · ');
+      el.querySelector('#plan-example').innerHTML = c > 0 && proj.rows.length
+        ? `Exemple avec ${money(c, b)} à cote ${String(o).replace('.', ',')} : ${relays}… Objectif de ${money(goal, b)} en environ ${proj.paliers} paliers gagnés d'affilée.` : '';
     };
     form.addEventListener('input', sync); form.addEventListener('change', sync); sync();
-    form.querySelector('[data-x=prefill]').addEventListener('click', () => {
-      const pl = readPlan(); const stakes = []; let s = capital();
-      for (let i = 0; i < 12 && s > 0; i++) { stakes.push(s); s = autoSplit(round2(s * pl.targetOdds), s, pl).stake; }
-      form.manualStakes.value = stakes.map((x) => String(x).replace('.', ',')).join(' ; ');
-    });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = new FormData(e.target);
@@ -833,7 +835,9 @@ async function settle(id, status) {
   await commit(txs, 'règlement', { ticketId: id, bankrollId: t.bankrollId, summary: `${STATUS_LABEL[prev]} → ${STATUS_LABEL[status]}${newReturn !== null ? ` (retour ${newReturn})` : ''}` });
   const plan = b && (status === 'won' || status === 'cashout') ? nextAction(b, S.transactions, S.tickets) : null;
   if (plan && plan.kind === 'withdraw' && plan.lastWon) {
-    toast(`Palier ${plan.lastWon.step} gagné : tu as ${money(plan.available, b)}. Retire ${money(plan.withdraw, b)} → palier ${plan.step} : rejoue ${money(plan.stake, b)}.`, 7000);
+    toast(`Palier ${plan.lastWon.step} gagné : relais ! Tu as ${money(plan.available, b)}. Retire ${money(plan.withdraw, b)} → palier ${plan.step} : rejoue ${money(plan.stake, b)}.`, 7000);
+  } else if (plan && plan.kind === 'ready' && plan.lastWon) {
+    toast(`Palier ${plan.lastWon.step} gagné. Pas de retrait : rejoue ${money(plan.stake, b)} (prochain relais à ${money(plan.nextRelayAt, b)}).`, 6000);
   } else if (status === 'won') toast(`Ticket réglé : GAGNÉ. Mise : ${money(t.stake, b)}. Retour : ${money(newReturn, b)}.${b ? ' Bankroll mise à jour.' : ''}`, 5000);
   else if (status === 'lost') toast(`Ticket réglé : PERDU. Mise perdue : ${money(t.stake, b)}.${b ? ' Capital restant recalculé.' : ''}`, 5000);
   else if (status === 'void') toast('Ticket remboursé : mise rendue.');
@@ -997,7 +1001,7 @@ document.addEventListener('click', async (e) => {
       const pre = new URLSearchParams(location.hash.split('?')[1] || '').get('b');
       draft = { fromScan: false, selections: [], bankrollId: pre || (act2.length === 1 ? act2[0].id : '') };
       const pb = bk(draft.bankrollId);
-      if (pb) { const a = nextAction(pb, S.transactions, S.tickets); if (a.kind === 'ready' || a.kind === 'withdraw') draft.stake = a.stake; }
+      if (pb && pb.mode === 'full') { const a = nextAction(pb, S.transactions, S.tickets); if (a.kind === 'ready' || a.kind === 'withdraw') draft.stake = a.stake; }
       render(); break;
     }
     case 'add-sel': $('#sels').insertAdjacentHTML('beforeend', selRow({})); break;

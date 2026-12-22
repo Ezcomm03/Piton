@@ -5,9 +5,9 @@ Piton ne place jamais de pari et ne fait jamais de retrait à ta place.
 
 ## Ce que fait la v1
 - Plusieurs bankrolls indépendantes : capital, objectif, bookmakers, limites et état.
-- Deux modes de plan :
-  - **Full Auto** : après chaque palier gagné, Piton calcule combien retirer et combien rejouer (part du gain à sécuriser + arrondi de la mise), puis estime combien de paliers il reste avant l'objectif.
-  - **Manuel** : tu écris ta mise palier par palier ; Piton te dit de retirer tout ce qui dépasse.
+- Deux modes :
+  - **Full Auto (stratégie des relais)** : on rejoue tout jusqu'à ce que la cagnotte double. À ce relais, Piton dit quoi retirer : d'abord l'argent sorti de sa poche, puis la moitié du gain fait depuis le relais précédent. La mise rejouée est arrondie à l'euro. Piton estime aussi le nombre de paliers restants avant l'objectif.
+  - **Manuel** : tu décides seul de tes mises et de tes retraits ; Piton suit et compte.
 - Tableau de bord par montante (les autres paris ne sont pas mélangés) : palier actuel, paris joués, gagnés et perdus, total misé, total gagné, en cours, sécurisé, bilan réel, tableau des paliers passés et prévus.
 - Scanner de captures : lecture **sur le téléphone** (Tesseract.js). Les champs incertains sont surlignés et il y a toujours une confirmation avant d'enregistrer.
 - Détection des doublons (même image, même référence ou mêmes caractéristiques), des images sans rapport et des captures de résultat.

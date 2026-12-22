@@ -1,29 +1,79 @@
 // Piton — plan de la montante et tableau de bord. Pur, déterministe, testable.
-// Mode 'semi' = Manuel (l'utilisateur écrit la mise de chaque palier).
-// Mode 'full' = Full Auto (Piton calcule : part du gain sécurisée + arrondi de la mise).
+//
+// Mode 'full' = Full Auto : Piton décide seul, avec la stratégie des RELAIS.
+//   1. Entre deux relais, on rejoue tout : aucun retrait.
+//   2. Relais = la cagnotte a DOUBLÉ depuis le dernier relais (ou depuis le départ).
+//   3. Au premier relais, on récupère d'abord l'argent sorti de sa poche.
+//      Aux suivants, on met de côté la moitié du gain fait depuis le dernier relais.
+//   4. La mise rejouée est arrondie à l'euro inférieur ; les centimes partent avec le retrait.
+//   5. Si la cagnotte suffit pour finir l'objectif, Piton propose de retirer ce qu'il manque.
+// Mode 'semi' = Manuel : l'utilisateur décide seul de ses mises et de ses retraits ; Piton suit et compte.
 import { TX, round2, isSettled, totalOdds, computeBankroll } from './engine.js';
 
-export const DEFAULT_PLAN = { targetOdds: 1.5, securePct: 50, roundStep: 1, manualStakes: [] };
+export const DEFAULT_PLAN = { targetOdds: 1.5 };
+export const RELAY_FACTOR = 2;     // la cagnotte doit doubler pour déclencher un relais
+export const RELAY_SECURE = 0.5;   // part du gain depuis le dernier relais mise de côté
+export const ROUND_STEP = 1;       // mise rejouée arrondie à l'euro
+
 export const planOf = (b) => ({ ...DEFAULT_PLAN, ...(b.plan || {}) });
 
-/** Arrondi vers le bas au pas choisi (1 € par défaut) : la mise rejouée est un montant « propre ». */
-export function floorStep(v, step = 1) {
+/** Arrondi vers le bas au pas choisi : la mise rejouée est un montant « propre ». */
+export function floorStep(v, step = ROUND_STEP) {
   const s = Number(step) > 0 ? Number(step) : 0.01;
   return round2(Math.floor(round2(v) / s + 1e-9) * s);
 }
 
-/** Règle Full Auto pour un palier gagné : combien on rejoue, combien on sécurise. */
-export function autoSplit(available, lastStake, plan) {
-  const profit = Math.max(0, round2(available - lastStake));
-  const keep = round2(available - (profit * plan.securePct) / 100);
-  const stake = floorStep(keep, plan.roundStep);
-  return { stake, withdraw: round2(available - stake), profit };
+/**
+ * Décision d'un relais à partir de la situation.
+ * @param available cagnotte actuelle (rien en jeu)
+ * @param base cagnotte au départ de l'étape (après le dernier relais / au lancement)
+ * @param toRecover argent de poche pas encore récupéré
+ * @param toGoal ce qu'il reste à sécuriser pour atteindre l'objectif (Infinity si aucun)
+ * @returns {{ relay: boolean, stake, withdraw, reason, nextRelayAt }}
+ */
+export function relayDecision(available, base, toRecover, toGoal = Infinity) {
+  const a = round2(available);
+  if (toGoal > 0 && a >= toGoal) {
+    const w = round2(toGoal);
+    return { relay: true, reason: 'goal', withdraw: w, stake: round2(a - w), nextRelayAt: null };
+  }
+  const nextRelayAt = round2(base * RELAY_FACTOR);
+  if (a + 0.004 < nextRelayAt) return { relay: false, stake: a, withdraw: 0, nextRelayAt };
+  let keep;
+  let reason;
+  if (toRecover > 0.004) {
+    reason = 'recover';
+    keep = a - Math.min(toRecover, a - base); // on ne redescend jamais sous la base de l'étape
+  } else {
+    reason = 'secure';
+    keep = base + (a - base) * (1 - RELAY_SECURE);
+  }
+  const stake = floorStep(keep) || round2(keep);
+  return { relay: true, reason, stake, withdraw: round2(a - stake), nextRelayAt: round2(stake * RELAY_FACTOR) };
+}
+
+const SIGN = { deposit: 1, settlement: 1, transfer_in: 1, correction: 1, stake: -1, withdrawal: -1, transfer_out: -1 };
+const availableAfter = (txs) => round2(txs.reduce((s, t) => s + (SIGN[t.type] || 0) * t.amount, 0));
+
+/**
+ * Base de l'étape en cours : la cagnotte juste après le dernier événement qui ouvre une étape
+ * (lancement, dépôt, retrait, perte). Les mises et gains entre deux, eux, font monter la cagnotte.
+ */
+export function stageBase(bankroll, transactions, tickets) {
+  const txs = transactions.filter((t) => t.bankrollId === bankroll.id).sort((a, b) => a.date.localeCompare(b.date));
+  const lostIds = new Set(tickets.filter((t) => t.bankrollId === bankroll.id && t.status === 'lost').map((t) => t.id));
+  let idx = -1;
+  txs.forEach((t, i) => {
+    if ([TX.DEPOSIT, TX.WITHDRAWAL, TX.TRANSFER_IN, TX.TRANSFER_OUT, TX.CORRECTION].includes(t.type)) idx = i;
+    if (t.type === TX.SETTLEMENT && lostIds.has(t.ticketId)) idx = i;
+  });
+  return idx < 0 ? 0 : availableAfter(txs.slice(0, idx + 1));
 }
 
 const byDate = (a, b) => (a.settledAt || a.createdAt || '').localeCompare(b.settledAt || b.createdAt || '');
 
 /**
- * Historique des paliers de la bankroll : un ligne par ticket réglé, numérotée comme la montante
+ * Historique des paliers : une ligne par ticket réglé, numérotée comme la montante
  * (+1 par gain, retour au palier 1 après une perte), avec les retraits faits juste après.
  */
 export function palierHistory(bankroll, transactions, tickets) {
@@ -41,81 +91,73 @@ export function palierHistory(bankroll, transactions, tickets) {
   });
 }
 
+function goalTarget(bankroll, st) {
+  const goal = Number(bankroll.goal || 0);
+  if (!(goal > 0)) return Infinity;
+  return bankroll.goalBasis === 'withdrawn_profit' ? goal + st.netInvested : goal;
+}
+
 /**
- * Où j'en suis maintenant : palier actuel, mise prévue, retrait à faire.
- * Retourne { kind, step, available, stake, withdraw, ... }
- * kind : 'open' (ticket en cours) | 'withdraw' (retirer puis rejouer) | 'ready' (prêt à jouer)
- *      | 'lost' (montante perdue, plus rien à jouer) | 'no_plan' (Manuel sans mise prévue)
+ * Où j'en suis maintenant.
+ * kind : 'open' (ticket en cours) | 'withdraw' (relais : retirer puis rejouer) | 'ready' (prêt à jouer)
+ *      | 'lost' (montante perdue) | 'free' (Manuel : l'utilisateur décide)
  */
 export function nextAction(bankroll, transactions, tickets) {
   const st = computeBankroll(bankroll, transactions, tickets);
-  const plan = planOf(bankroll);
   const mine = tickets.filter((t) => t.bankrollId === bankroll.id);
   const open = mine.filter((t) => !isSettled(t.status));
-  const step = st.step;
-  const base = { step, available: st.available, exposed: st.exposed, mode: bankroll.mode };
+  const base = { step: st.step, available: st.available, exposed: st.exposed, mode: bankroll.mode };
 
   if (open.length) {
     const t = open[0];
     return { ...base, kind: 'open', ticket: t, stake: t.stake, potential: round2(t.stake * totalOdds(t)), count: open.length };
   }
   if (!(st.available > 0.004)) return { ...base, kind: 'lost', stake: 0, withdraw: 0 };
+  if (bankroll.mode === 'semi') return { ...base, kind: 'free', stake: st.available, withdraw: 0 };
 
   const settled = mine.filter((t) => isSettled(t.status)).sort(byDate);
   const last = settled[settled.length - 1];
   const lastWon = last && (last.status === 'won' || last.status === 'cashout') ? last : null;
-  const withdrawnSince = lastWon ? round2(transactions.filter((x) => x.bankrollId === bankroll.id &&
-    x.type === TX.WITHDRAWAL && x.date >= (lastWon.settledAt || '')).reduce((a, x) => a + x.amount, 0)) : 0;
-
-  let stake; let note = '';
-  if (bankroll.mode === 'semi') {
-    const planned = Number((plan.manualStakes || [])[step - 1]);
-    if (!(planned > 0)) return { ...base, kind: 'no_plan', stake: 0, withdraw: 0 };
-    stake = round2(planned);
-    if (stake > st.available) { note = `Ton plan prévoit ${stake} €, mais tu n'as que ${st.available} € : rejoue au maximum ce que tu as.`; stake = st.available; }
-  } else if (lastWon && withdrawnSince === 0) {
-    stake = autoSplit(st.available, lastWon.stake, plan).stake;
-  } else {
-    stake = floorStep(st.available, plan.roundStep) || st.available;
-  }
-  const withdraw = round2(st.available - stake);
+  const stage = stageBase(bankroll, transactions, tickets);
+  const toRecover = Math.max(0, round2(st.netInvested - st.secured));
+  const toGoal = Math.max(0, round2(goalTarget(bankroll, st) - st.secured));
+  const d = relayDecision(st.available, stage, toRecover, toGoal);
   return {
-    ...base, kind: withdraw > 0.004 ? 'withdraw' : 'ready', stake, withdraw, note,
-    lastWon: lastWon ? { step: step - 1, stake: lastWon.stake, ret: lastWon.settledReturn, available: st.available } : null,
-    withdrawnSince,
+    ...base, kind: d.relay ? 'withdraw' : 'ready', stake: d.stake, withdraw: d.withdraw, reason: d.reason,
+    nextRelayAt: d.relay ? null : d.nextRelayAt, stageBase: stage, toRecover,
+    lastWon: lastWon ? { step: st.step - 1, stake: lastWon.stake, ret: lastWon.settledReturn } : null,
   };
 }
 
 /**
- * Projection : si tous les prochains paliers sont gagnés à la cote visée, combien de paliers
- * avant l'objectif ? Ce n'est jamais une promesse : un seul palier perdu arrête la montante.
+ * Projection Full Auto : si tous les prochains paliers sont gagnés à la cote visée, combien
+ * de paliers avant l'objectif, et où tombent les relais. Jamais une promesse.
  */
-export function projectToGoal(bankroll, transactions, tickets, startStake, { max = 60 } = {}) {
+export function projectToGoal(bankroll, transactions, tickets, { max = 80 } = {}) {
   const st = computeBankroll(bankroll, transactions, tickets);
-  const plan = planOf(bankroll);
-  const odds = Number(plan.targetOdds) > 1 ? Number(plan.targetOdds) : 1.5;
-  const goal = Number(bankroll.goal || 0);
-  const target = bankroll.goalBasis === 'withdrawn_profit' ? goal + st.netInvested : goal;
-  let secured = st.secured; let stake = round2(startStake);
+  const odds = Number(planOf(bankroll).targetOdds) > 1 ? Number(planOf(bankroll).targetOdds) : 1.5;
+  const target = goalTarget(bankroll, st);
   const rows = [];
-  if (!(goal > 0) || !(stake > 0)) return { reachable: false, paliers: 0, rows, odds, probability: 0, reason: !(goal > 0) ? 'no_goal' : 'no_stake' };
-  for (let i = 0; i < max && secured < target; i++) {
-    const palier = st.step + i;
+  if (!Number.isFinite(target)) return { reachable: false, paliers: 0, rows, odds, probability: 0, reason: 'no_goal' };
+  if (bankroll.mode === 'semi') return { reachable: false, paliers: 0, rows, odds, probability: 0, reason: 'manual' };
+
+  const a = nextAction(bankroll, transactions, tickets);
+  if (a.kind === 'lost') return { reachable: false, paliers: 0, rows, odds, probability: 0, reason: 'lost' };
+  let secured = st.secured; let base; let stake;
+  if (a.kind === 'withdraw') { secured = round2(secured + a.withdraw); base = a.stake; stake = a.stake; } else { base = a.stageBase || a.stake; stake = a.stake; }
+  let toRecover = Math.max(0, round2(st.netInvested - secured));
+  let palier = st.step;
+  for (let i = 0; i < max && secured < target && stake > 0; i++) {
     const ret = round2(stake * odds);
-    let next;
-    if (bankroll.mode === 'semi') {
-      const planned = Number((plan.manualStakes || [])[palier]);
-      next = planned > 0 ? Math.min(round2(planned), ret) : ret;
-    } else next = autoSplit(ret, stake, plan).stake;
-    const withdraw = round2(ret - next);
-    secured = round2(secured + withdraw);
-    rows.push({ palier, stake, odds, ret, withdraw, secured });
-    if (!(next > 0)) break;
-    stake = next;
+    const d = relayDecision(ret, base, toRecover, round2(target - secured));
+    secured = round2(secured + d.withdraw);
+    toRecover = Math.max(0, round2(toRecover - d.withdraw));
+    rows.push({ palier, stake, odds, ret, withdraw: d.withdraw, relay: d.relay, secured });
+    if (d.relay) base = d.stake;
+    stake = d.stake; palier += 1;
   }
   const reachable = secured >= target;
-  const probability = Math.pow(1 / odds, rows.length);
-  return { reachable, paliers: rows.length, rows, odds, probability, target };
+  return { reachable, paliers: rows.length, rows, odds, probability: Math.pow(1 / odds, rows.length), target };
 }
 
 /** Chiffres du tableau de bord : uniquement les tickets de cette bankroll (pas les autres paris). */
@@ -124,21 +166,21 @@ export function dashboardStats(bankroll, transactions, tickets) {
   const mine = tickets.filter((t) => t.bankrollId === bankroll.id);
   const count = (s) => mine.filter((t) => t.status === s).length;
   const settled = mine.filter((t) => isSettled(t.status));
-  const decided = count('won') + count('lost');
+  const wins = count('won') + count('cashout');
+  const decided = wins + count('lost');
   const hist = palierHistory(bankroll, transactions, tickets);
   const oddsList = mine.map(totalOdds).filter((o) => o > 1);
   return {
     ...st,
     bets: mine.length,
-    won: count('won') + count('cashout'), lost: count('lost'), voided: count('void'),
+    won: wins, lost: count('lost'), voided: count('void'),
     open: count('pending'), review: count('review'),
     totalStaked: round2(mine.reduce((a, t) => a + Number(t.stake || 0), 0)),
     totalReturned: round2(settled.reduce((a, t) => a + Number(t.settledReturn || 0), 0)),
-    winRate: decided ? (count('won') + count('cashout')) / (decided + count('cashout')) : null,
+    winRate: decided ? wins / decided : null,
     avgOdds: oddsList.length ? round2(oddsList.reduce((a, o) => a + o, 0) / oddsList.length) : 0,
     bestPalier: hist.reduce((m, r) => Math.max(m, r.status === 'won' || r.status === 'cashout' ? r.palier : 0), 0),
     runs: hist.length ? hist[hist.length - 1].run : 1,
     history: hist,
-    atRisk: round2(st.available + st.exposed),
   };
 }

@@ -154,3 +154,6 @@ table.paliers { width: 100%; border-collapse: collapse; font-size: 14px; font-va
 .seg small { font-weight: 400; color: var(--muted); font-size: 12px; }
 .seg input:checked + span { border-color: var(--accent); background: #123a2a; }
 #b-form[data-mode="full"] .only-semi, #b-form[data-mode="semi"] .only-full { display: none; }
+
+.paliers tr.r-plan.relay td { color: var(--pos); font-style: normal; }
+.plan-box ul { margin: 0; }
