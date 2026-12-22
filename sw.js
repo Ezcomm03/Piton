@@ -1,8 +1,8 @@
 // Piton — service worker : hors ligne + réception des captures partagées (Android).
-const VERSION = 'piton-v8';
+const VERSION = 'piton-v9';
 const SHELL = [
   './', './index.html', './css/style.css', './manifest.webmanifest',
-  './js/app.js', './js/engine.js', './js/plan.js', './js/parser.js', './js/db.js', './js/ocr.js',
+  './js/app.js', './js/engine.js', './js/plan.js', './js/stats.js', './js/parser.js', './js/db.js', './js/ocr.js',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png', './icons/logo-mark-128.png', './icons/wordmark.png', './icons/favicon-32.png',
 ];
 

@@ -7,6 +7,7 @@ import {
 } from './engine.js';
 import { parseTicketText } from './parser.js';
 import { planOf, nextAction, projectToGoal, dashboardStats, DEFAULT_PLAN } from './plan.js';
+import { filterTickets, computeStats, summary, settledDate, ticketsCSV, transactionsCSV } from './stats.js';
 import * as db from './db.js';
 
 // ---------------- État ----------------
@@ -78,6 +79,19 @@ function confirmSheet({ title, body, ok = 'Confirmer', cancel = 'Annuler', dange
   });
 }
 
+/** Feuille à plusieurs choix : renvoie la valeur choisie, ou '' si annulé. */
+function choiceSheet({ title, body, options }) {
+  return new Promise((resolve) => {
+    openSheet(`<h2>${esc(title)}</h2><div class="sheet-body">${body}</div><div class="choices">${options.map(([v, l, cls]) => `<button class="btn ${cls}" data-choice="${v}">${esc(l)}</button>`).join('')}</div>`, (el) => {
+      el.addEventListener('click', (ev) => {
+        const x = ev.target.closest('[data-choice]');
+        if (x) { closeSheet(); resolve(x.dataset.choice); }
+      });
+    });
+    $('#sheet .sheet-backdrop').addEventListener('click', () => resolve(''), { once: true });
+  });
+}
+
 async function imgURL(id) {
   if (!id) return '';
   if (imgUrls.has(id)) return imgUrls.get(id);
@@ -108,9 +122,11 @@ function nowCard(b) {
   let body = ''; let btn = '';
   switch (a.kind) {
     case 'open':
-      body = `<div class="now-title">Palier ${a.step} en cours</div>
-        <div><b>${money(a.stake, b)}</b> joués · retour possible <b>${money(a.potential, b)}</b>${a.count > 1 ? ` · ${a.count} tickets` : ''}</div>`;
-      btn = `<a class="btn small" href="#/t/${a.ticket.id}">Indiquer le résultat</a>`;
+      body = `<div class="now-title">Palier ${a.step} en cours${a.count > 1 ? ` · ${a.count} tickets` : ''}</div>
+        <div><b>${money(a.stake, b)}</b> joués · retour possible <b>${money(a.potential, b)}</b></div>
+        ${a.count > 1 ? `<p class="small warn">Plusieurs tickets en cours dans la même montante : Piton calculera le relais quand tous seront réglés.</p>
+        <div class="list">${a.tickets.map(ticketRow).join('')}</div>` : ''}`;
+      btn = a.count > 1 ? '' : `<a class="btn small" href="#/t/${a.ticket.id}">Indiquer le résultat</a>`;
       break;
     case 'withdraw': {
       const why = {
@@ -127,6 +143,7 @@ function nowCard(b) {
           <div class="arrow">→</div>
           <div><span class="lbl">Palier ${a.step} : rejoue</span><b>${money(a.stake, b)}</b></div>
         </div>`;
+      body += '<p class="small muted">À faire toi-même chez ton bookmaker, puis confirme ici.</p>';
       btn = `<button class="btn small primary" data-act="plan-withdraw" data-id="${b.id}" data-amount="${a.withdraw}">J'ai retiré ${money(a.withdraw, b)}</button>`;
       break;
     }
@@ -162,7 +179,7 @@ function nowCard(b) {
     goalLine = `<div class="goal-line">
       <div class="row between small"><span>Objectif ${money(st.goal, b)}</span><span><b>${money(st.progressValue, b)}</b> sécurisé</span></div>${progressBar(st.progress)}${txt}</div>`;
   }
-  return `<section class="card now"><div class="lbl">Où j'en suis · ${esc(modeName(b))}</div>
+  return `<section class="card now"><div class="lbl">Où j'en suis · ${esc(modeName(b))}${b.mode === 'full' ? ' · Piton calcule, c\'est toi qui joues et retires' : ''}</div>
     ${body}${btn ? `<div class="row gap mt">${btn}</div>` : ''}${goalLine}</section>`;
 }
 
@@ -221,7 +238,7 @@ function ticketRow(t) {
   const b = bk(t.bankrollId);
   return `<a class="item" href="#/t/${t.id}">
     <div class="grow"><div class="item-title">${esc(ticketTitle(t))}</div>
-    <div class="muted small">${esc(b ? b.name : 'Hors montante')} · ${esc(t.bookmaker || '—')} · ${fmtDate(t.eventDate || t.createdAt)}</div></div>
+    <div class="muted small">${esc(b ? b.name : 'Hors montante')} · ${esc(t.bookmaker || '—')} · ${isSettled(t.status) && t.settledAt ? `réglé ${fmtDate(t.settledAt)}` : fmtDate(t.eventDate || t.createdAt)}</div></div>
     <div class="right"><div>${money(t.stake, b)} <span class="muted small">@ ${totalOdds(t) || '—'}</span></div>${statusChip(t.status)}</div></a>`;
 }
 
@@ -520,6 +537,18 @@ async function saveDraft(form) {
     if (!go) return;
   }
 
+  const openHere = b ? S.tickets.filter((t) => t.bankrollId === b.id && !isSettled(t.status)) : [];
+  if (openHere.length) {
+    const choice = await choiceSheet({
+      title: 'Un ticket est déjà en cours',
+      body: `<p>${esc(b.name)} a déjà ${openHere.length > 1 ? `${openHere.length} tickets` : 'un ticket'} en cours (${money(openHere.reduce((s, t) => s + t.stake, 0), b)} joués).</p>
+        <p>Une montante, c'est normalement un pari à la fois. Si c'est un pari à côté, garde-le hors montante : il ne touchera pas à ta cagnotte.</p>`,
+      options: [['none', 'Le garder hors montante', 'primary'], ['add', 'L\'ajouter quand même à la montante', ''], ['', 'Annuler', 'ghost']],
+    });
+    if (!choice) return;
+    if (choice === 'none') { form.querySelector('[name=bankrollId]').value = 'none'; return saveDraft(form); }
+  }
+
   if (b && b.mode === 'semi') {
     const st = computeBankroll(b, S.transactions, S.tickets);
     const ok = await confirmSheet({
@@ -571,37 +600,108 @@ views.ticket = (id) => {
     <button class="btn danger ghost mt" data-act="delete-ticket" data-id="${id}">Supprimer ce ticket</button>`;
 };
 
-let histFilter = { b: '', bm: '', sport: '', status: '', from: '', to: '', tab: 'tickets' };
-views.history = () => {
-  const f = histFilter;
-  const list = S.tickets.filter((t) => (!f.b || (f.b === 'none' ? !t.bankrollId : t.bankrollId === f.b)) && (!f.bm || t.bookmaker === f.bm) &&
-    (!f.sport || t.sport === f.sport) && (!f.status || t.status === f.status) &&
-    (!f.from || (t.createdAt || '') >= f.from) && (!f.to || (t.createdAt || '').slice(0, 10) <= f.to))
-    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+let histFilter = { b: '', bm: '', sport: '', status: '', period: '', dateOn: 'settled', from: '', to: '', tab: 'tickets' };
+const pctTxt = (r) => (r == null ? '—' : `${r >= 0 ? '+' : ''}${(r * 100).toFixed(1).replace('.', ',')} %`);
+const signed = (n) => `<span class="${n > 0 ? 'pos' : n < 0 ? 'neg' : ''}">${n > 0 ? '+' : ''}${fmtMoney(n, S.settings.currency)}</span>`;
+const monthName = (k) => { const [y, m] = k.split('-'); return new Date(Number(y), Number(m) - 1, 1).toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }); };
+
+function histFilters(f) {
   const opts = (arr, sel) => arr.map(([v, l]) => `<option value="${esc(v)}" ${sel === v ? 'selected' : ''}>${esc(l)}</option>`).join('');
   const bms = [...new Set(S.tickets.map((t) => t.bookmaker).filter(Boolean))];
   const sports = [...new Set(S.tickets.map((t) => t.sport).filter(Boolean))];
-  const staked = round2(list.reduce((a, t) => a + t.stake, 0));
-  const returned = round2(list.filter((t) => isSettled(t.status)).reduce((a, t) => a + (t.settledReturn || 0), 0));
-  const settledStake = round2(list.filter((t) => isSettled(t.status)).reduce((a, t) => a + t.stake, 0));
-  return `<header class="top"><h1>Historique</h1></header>
-    <div class="tabs"><button class="${f.tab === 'tickets' ? 'on' : ''}" data-act="hist-tab" data-tab="tickets">Tickets</button><button class="${f.tab === 'audit' ? 'on' : ''}" data-act="hist-tab" data-tab="audit">Journal des modifications</button></div>
-    ${f.tab === 'audit' ? `<div class="list">${S.audit.slice().reverse().map((l) => `<div class="item small"><div class="grow">${esc(l.action.replace(/_/g, ' '))}${l.summary ? ` — ${esc(l.summary)}` : ''}${l.bankrollId ? ` <span class="muted">(${esc(bk(l.bankrollId)?.name || '')})</span>` : ''}</div><div class="muted">${fmtDateTime(l.date)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div>` : `
-    <form id="hist-form" class="filters">
-      <select name="b"><option value="">Toutes bankrolls</option>${opts(S.bankrolls.map((b) => [b.id, b.name]).concat([['none', 'Hors montante']]), f.b)}</select>
+  return `<form id="hist-form" class="filters">
+      <select name="b"><option value="">Tous mes paris</option>${opts([['montantes', 'Toutes les montantes'], ...S.bankrolls.map((b) => [b.id, b.name]), ['none', 'Hors montante']], f.b)}</select>
+      <select name="period">${opts([['', 'Depuis le début'], ['7', '7 derniers jours'], ['30', '30 derniers jours'], ['month', 'Ce mois-ci'], ['year', 'Cette année'], ['custom', 'Dates précises…']], f.period)}</select>
       <select name="bm"><option value="">Tous bookmakers</option>${opts(bms.map((x) => [x, x]), f.bm)}</select>
       <select name="sport"><option value="">Tous sports</option>${opts(sports.map((x) => [x, x]), f.sport)}</select>
-      <select name="status"><option value="">Tous statuts</option>${opts(Object.entries(STATUS_LABEL), f.status)}</select>
-      <input type="date" name="from" value="${f.from}" aria-label="Du"><input type="date" name="to" value="${f.to}" aria-label="Au">
-    </form>
-    <div class="card grid3 small"><div><span class="lbl">Tickets</span>${list.length}</div><div><span class="lbl">Misé</span>${fmtMoney(staked, S.settings.currency)}</div><div><span class="lbl">Résultat réglé</span><span class="${returned - settledStake >= 0 ? 'pos' : 'neg'}">${fmtMoney(returned - settledStake, S.settings.currency)}</span></div></div>
-    <div class="list">${list.map(ticketRow).join('') || '<p class="muted">Aucun ticket.</p>'}</div>`}`;
+      ${f.tab === 'tickets' ? `<select name="status"><option value="">Tous statuts</option>${opts(Object.entries(STATUS_LABEL), f.status)}</select>` : ''}
+      ${f.period ? `<select name="dateOn">${opts([['settled', 'Date de règlement'], ['placed', 'Date du pari']], f.dateOn)}</select>` : ''}
+      ${f.period === 'custom' ? `<input type="date" name="from" value="${f.from}" aria-label="Du"><input type="date" name="to" value="${f.to}" aria-label="Au">` : ''}
+    </form>`;
+}
+
+function profitChart(points) {
+  if (points.length < 3) return '';
+  const W = 320; const H = 130; const pad = 8;
+  const vals = points.map((p) => p.value); const max = Math.max(0, ...vals); const min = Math.min(0, ...vals); const span = max - min || 1;
+  const x = (i) => pad + (i * (W - 2 * pad)) / (points.length - 1);
+  const y = (v) => H - pad - ((v - min) / span) * (H - 2 * pad);
+  const d = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join(' ');
+  const last = vals[vals.length - 1];
+  return `<svg viewBox="0 0 ${W} ${H}" class="chart tall" preserveAspectRatio="none">
+      <line x1="0" x2="${W}" y1="${y(0).toFixed(1)}" y2="${y(0).toFixed(1)}" class="zero"/>
+      <path d="${d}" class="${last >= 0 ? 'l2' : 'l3'}"/></svg>
+    <div class="row between small muted"><span>${fmtDate(points[1].date)}</span><span>max ${fmtMoney(max, S.settings.currency)} · min ${fmtMoney(min, S.settings.currency)}</span></div>`;
+}
+
+function groupTable(title, rows, label = (k) => k) {
+  if (!rows.length) return '';
+  return `<section class="card"><div class="dash-title">${title}</div><table class="paliers stats">
+    <thead><tr><th></th><th>Paris</th><th>Misé</th><th>Bénéfice</th><th>ROI</th><th>Réussite</th></tr></thead><tbody>
+    ${rows.map((g) => `<tr><td class="k">${esc(label(g.key))}</td><td>${g.count}</td><td>${fmtMoney(g.staked, S.settings.currency)}</td><td>${signed(g.profit)}</td><td>${pctTxt(g.roi)}</td><td>${g.winRate == null ? '—' : `${Math.round(g.winRate * 100)} %`}</td></tr>`).join('')}
+    </tbody></table></section>`;
+}
+
+function statsView(list) {
+  const s = computeStats(list);
+  if (!s.count) return `<p class="muted">Aucun pari réglé avec ces filtres.${s.pending ? ` (${s.pending} en cours ou à vérifier, pas encore comptés.)` : ''}</p>`;
+  const st = s.streaks; const dd = s.curve.maxDrawdown;
+  const cur = st.current ? `${st.current.n} ${st.current.type === 'W' ? 'gagné' : 'perdu'}${st.current.n > 1 ? 's' : ''} d'affilée` : '—';
+  return `<section class="card dash">
+      <div class="dash-title">Bilan</div>
+      <div class="grid3">
+        <div><span class="lbl">Bénéfice net</span><b>${signed(s.profit)}</b></div>
+        <div><span class="lbl">ROI</span><b class="${s.roi >= 0 ? 'pos' : 'neg'}">${pctTxt(s.roi)}</b></div>
+        <div><span class="lbl">Réussite</span><b>${s.winRate == null ? '—' : `${Math.round(s.winRate * 100)} %`}</b></div>
+        <div><span class="lbl">Paris réglés</span><b>${s.count}</b></div>
+        <div><span class="lbl">Total misé</span><b>${fmtMoney(s.staked, S.settings.currency)}</b></div>
+        <div><span class="lbl">Cote moyenne</span><b>${s.avgOdds ? String(s.avgOdds).replace('.', ',') : '—'}</b></div>
+      </div>
+      <p class="small muted">${s.wins} gagnés · ${s.losses} perdus${s.voids ? ` · ${s.voids} remboursés` : ''}${s.pending ? ` · ${s.pending} en cours (pas comptés)` : ''}. ROI = bénéfice ÷ total misé.</p>
+      <div class="dash-title">Séries</div>
+      <div class="grid3">
+        <div><span class="lbl">Meilleure série</span><b class="pos">${st.longestWin} gagné${st.longestWin > 1 ? 's' : ''}</b></div>
+        <div><span class="lbl">Pire série</span><b class="neg">${st.longestLoss} perdu${st.longestLoss > 1 ? 's' : ''}</b></div>
+        <div><span class="lbl">En ce moment</span><b>${cur}</b></div>
+      </div>
+      <div class="dash-title">Plus forte baisse (drawdown)</div>
+      <p><b class="neg">${dd.amount ? `−${fmtMoney(dd.amount, S.settings.currency)}` : 'Aucune'}</b>${dd.amount ? ` <span class="small muted">${fmtDate(dd.from) === fmtDate(dd.to) ? `le ${fmtDate(dd.to)}` : `du ${fmtDate(dd.from)} au ${fmtDate(dd.to)}`}</span>` : ''}</p>
+      <p class="small muted">C'est ce que ton bénéfice a perdu au pire moment, depuis son plus haut. Ça montre le creux qu'il faut pouvoir encaisser.</p>
+    </section>
+    <section class="card"><div class="dash-title">Bénéfice cumulé</div>${profitChart(s.curve.points)}</section>
+    ${groupTable('Par mois', s.byMonth, monthName)}
+    ${groupTable('Par bookmaker', s.byBookmaker)}
+    ${groupTable('Par sport', s.bySport)}
+    ${groupTable('Simple ou combiné', s.byType)}
+    ${groupTable('Par tranche de cote', s.byOdds)}
+    ${s.best || s.worst ? `<section class="card"><div class="dash-title">Extrêmes</div><div class="list">
+      ${s.best ? `<a class="item" href="#/t/${s.best.t.id}"><div class="grow small">Plus gros gain<div class="item-title">${esc(ticketTitle(s.best.t))}</div></div><div>${signed(s.best.p)}</div></a>` : ''}
+      ${s.worst ? `<a class="item" href="#/t/${s.worst.t.id}"><div class="grow small">Plus grosse perte<div class="item-title">${esc(ticketTitle(s.worst.t))}</div></div><div>${signed(s.worst.p)}</div></a>` : ''}
+    </div></section>` : ''}
+    <p class="small muted">Ces chiffres décrivent le passé : ils ne prédisent pas les prochains résultats.</p>`;
+}
+
+views.history = () => {
+  const f = histFilter;
+  const tabs = `<div class="tabs"><button class="${f.tab === 'tickets' ? 'on' : ''}" data-act="hist-tab" data-tab="tickets">Tickets</button><button class="${f.tab === 'stats' ? 'on' : ''}" data-act="hist-tab" data-tab="stats">Stats</button><button class="${f.tab === 'audit' ? 'on' : ''}" data-act="hist-tab" data-tab="audit">Journal</button></div>`;
+  if (f.tab === 'audit') {
+    return `<header class="top"><h1>Historique</h1></header>${tabs}<div class="list">${S.audit.slice().reverse().map((l) => `<div class="item small"><div class="grow">${esc(l.action.replace(/_/g, ' '))}${l.summary ? ` — ${esc(l.summary)}` : ''}${l.bankrollId ? ` <span class="muted">(${esc(bk(l.bankrollId)?.name || '')})</span>` : ''}</div><div class="muted">${fmtDateTime(l.date)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div>`;
+  }
+  const list = filterTickets(S.tickets, f);
+  if (f.tab === 'stats') return `<header class="top"><h1>Statistiques</h1></header>${tabs}${histFilters(f)}${statsView(filterTickets(S.tickets, { ...f, status: '' }))}`;
+  const key = (t) => (f.dateOn === 'placed' ? t.createdAt : settledDate(t) || t.createdAt) || '';
+  list.sort((a, b) => key(b).localeCompare(key(a)));
+  const s = summary(list);
+  return `<header class="top"><h1>Historique</h1><button class="btn small push" data-act="export-csv-list">Exporter en CSV</button></header>${tabs}${histFilters(f)}
+    <div class="card grid3 small"><div><span class="lbl">Tickets</span>${list.length}</div><div><span class="lbl">Misé (réglés)</span>${fmtMoney(s.staked, S.settings.currency)}</div><div><span class="lbl">Bénéfice</span>${signed(s.profit)}</div></div>
+    <div class="list">${list.map(ticketRow).join('') || '<p class="muted">Aucun ticket.</p>'}</div>`;
 };
 
 views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a><h1>Réglages</h1></header>
   <section class="card"><h3>Sauvegarde</h3>
     <p class="small muted">Tes données sont uniquement sur ce téléphone. Exporte régulièrement une sauvegarde (Fichiers / iCloud Drive).</p>
     <div class="row gap wrap"><button class="btn primary" data-act="export">Exporter (avec captures)</button><button class="btn" data-act="export-light">Exporter (sans captures)</button>
+    <button class="btn" data-act="export-csv">Exporter pour Excel (CSV)</button>
     <label class="btn">Importer une sauvegarde<input type="file" accept="application/json,.json" hidden data-input="import"></label></div>
     <p class="small muted" id="persist-status"></p></section>
   <section class="card"><h3>Devise par défaut</h3>
@@ -616,7 +716,7 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
-  <p class="small muted center">Piton v1 · usage personnel</p>`;
+  <p class="small muted center">Piton v1.1 · usage personnel</p>`;
 
 // ---------------- Formulaires bankroll & mouvements ----------------
 function bankrollForm(b) {
@@ -638,10 +738,11 @@ function bankrollForm(b) {
       <label>Bookmakers (séparés par des virgules)<input name="bookmakers" value="${esc((b?.bookmakers || []).join(', '))}" placeholder="Winamax, Betclic"></label>
       <div class="plan-box">
         <div class="seg" role="radiogroup" aria-label="Mode">
-          <label><input type="radio" name="mode" value="full" ${b?.mode !== 'semi' ? 'checked' : ''}><span>Full Auto<small>Piton décide</small></span></label>
+          <label><input type="radio" name="mode" value="full" ${b?.mode !== 'semi' ? 'checked' : ''}><span>Full Auto<small>Piton calcule, tu joues</small></span></label>
           <label><input type="radio" name="mode" value="semi" ${b?.mode === 'semi' ? 'checked' : ''}><span>Manuel<small>je décide</small></span></label>
         </div>
         <div class="only-full">
+          <p class="small">Piton calcule quoi rejouer et quoi retirer. <b>Il ne place aucun pari et ne fait aucun retrait</b> : c'est toi qui le fais chez ton bookmaker, puis tu le confirmes ici.</p>
           <p class="small"><b>Stratégie des relais.</b> Tu rejoues tout, sans retrait, jusqu'à ce que ta cagnotte double. À ce moment-là (un relais), Piton te dit quoi retirer :</p>
           <ul class="small">
             <li>au 1er relais, tu récupères l'argent sorti de ta poche ;</li>
@@ -941,6 +1042,12 @@ async function checkSharedFiles() {
   enqueue(blobs);
 }
 
+/** Partage (iPhone : « Enregistrer dans Fichiers ») ou téléchargement. */
+async function shareFiles(files) {
+  if (navigator.canShare?.({ files })) { try { await navigator.share({ files }); } catch { /* annulé */ } return; }
+  for (const f of files) { const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); }
+}
+
 // ---------------- Routeur ----------------
 function route() {
   const [path, query] = location.hash.replace(/^#/, '').split('?');
@@ -1029,12 +1136,22 @@ document.addEventListener('click', async (e) => {
       toast('Ticket supprimé.'); history.back(); break;
     }
     case 'hist-tab': histFilter.tab = el.dataset.tab; render(); break;
+    case 'export-csv-list': {
+      const name = (id2) => bk(id2)?.name || '';
+      await shareFiles([new File([ticketsCSV(filterTickets(S.tickets, histFilter), name)], `piton-tickets-${today()}.csv`, { type: 'text/csv' })]);
+      break;
+    }
+    case 'export-csv': {
+      const name = (id2) => bk(id2)?.name || '';
+      await shareFiles([
+        new File([ticketsCSV(S.tickets, name)], `piton-tickets-${today()}.csv`, { type: 'text/csv' }),
+        new File([transactionsCSV(S.transactions, name)], `piton-mouvements-${today()}.csv`, { type: 'text/csv' }),
+      ]);
+      break;
+    }
     case 'export': case 'export-light': {
       const json = await db.exportAll(S, act === 'export');
-      const file = new File([json], `piton-sauvegarde-${today()}.json`, { type: 'application/json' });
-      if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch { /* annulé */ } } else {
-        const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
-      }
+      await shareFiles([new File([json], `piton-sauvegarde-${today()}.json`, { type: 'application/json' })]);
       break;
     }
     case 'wipe': {

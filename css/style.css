@@ -158,3 +158,11 @@ table.paliers { width: 100%; border-collapse: collapse; font-size: 14px; font-va
 .paliers tr.r-plan.relay td { color: var(--pos); font-style: normal; }
 .plan-box ul { margin: 0; }
 .brand img.wordmark { border-radius: 0; height: 26px; width: auto; }
+.choices { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.warn { color: var(--orange, #f0a43a); }
+.chart.tall { height: 130px; }
+.chart .zero { stroke: var(--line); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+.chart .l3 { stroke: var(--neg); }
+table.stats td, table.stats th { padding: 7px 3px; font-size: 12px; }
+table.stats td.k { white-space: normal; font-weight: 600; }
+.card:has(> table.stats) { overflow-x: auto; }

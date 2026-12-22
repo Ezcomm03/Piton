@@ -109,8 +109,13 @@ export function nextAction(bankroll, transactions, tickets) {
   const base = { step: st.step, available: st.available, exposed: st.exposed, mode: bankroll.mode };
 
   if (open.length) {
-    const t = open[0];
-    return { ...base, kind: 'open', ticket: t, stake: t.stake, potential: round2(t.stake * totalOdds(t)), count: open.length };
+    // Plusieurs tickets peuvent être en cours en même temps : on les additionne tous.
+    const sorted = [...open].sort((x, y) => (x.createdAt || '').localeCompare(y.createdAt || ''));
+    return {
+      ...base, kind: 'open', ticket: sorted[0], tickets: sorted, count: sorted.length,
+      stake: round2(sorted.reduce((s, t) => s + Number(t.stake || 0), 0)),
+      potential: round2(sorted.reduce((s, t) => s + Number(t.stake || 0) * (totalOdds(t) || 0), 0)),
+    };
   }
   if (!(st.available > 0.004)) return { ...base, kind: 'lost', stake: 0, withdraw: 0 };
   if (bankroll.mode === 'semi') return { ...base, kind: 'free', stake: st.available, withdraw: 0 };
