@@ -887,7 +887,7 @@ function reviewView() {
         <label class="${fieldCls(c, 'stake')}">Mise<input name="stake" inputmode="decimal" value="${d.stake || ''}" required></label>
         <label class="${fieldCls(c, 'totalOdds')}">Cote totale<input name="totalOdds" inputmode="decimal" value="${d.totalOdds || ''}"></label>
         <label class="${fieldCls(c, 'potentialReturn')}">Retour potentiel<input name="potentialReturn" inputmode="decimal" value="${d.potentialReturn || ''}"></label>
-        <label class="${fieldCls(c, 'ref')}">Référence<input name="ref" value="${esc(d.ref)}"></label>
+        <input type="hidden" name="ref" value="${esc(d.ref)}">
         <label class="${fieldCls(c, 'eventDate')}">Date de l'événement<input type="datetime-local" name="eventDate" value="${esc((d.eventDate || '').slice(0, 16).length === 10 ? `${d.eventDate}T00:00` : (d.eventDate || '').slice(0, 16))}"></label>
         <label>Compétition<input name="competition" value="${esc(d.competition)}"></label>
       </div>

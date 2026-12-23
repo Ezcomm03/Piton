@@ -1,5 +1,5 @@
 // Piton — service worker : hors ligne + réception des captures partagées (Android).
-const VERSION = 'piton-v25';
+const VERSION = 'piton-v26';
 const SHELL = [
   './', './index.html', './css/style.css', './manifest.webmanifest',
   './js/app.js', './js/engine.js', './js/plan.js', './js/stats.js', './js/books.js', './js/scores.js', './js/backup.js', './js/parser.js', './js/db.js', './js/ocr.js',
