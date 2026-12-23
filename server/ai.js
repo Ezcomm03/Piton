@@ -23,7 +23,8 @@ Réponds uniquement avec le JSON demandé.
 - selections : une entrée par sélection. event = "Équipe A - Équipe B" (ou le nom du joueur / de la course pour le golf, le tennis…), market = type de pari (Résultat, Buteur, Plus/Moins, Handicap, Les deux équipes marquent…), pick = le choix exact tel qu'écrit, odds = cote de la sélection.
 - eventDate : date et heure du match si visibles, au format AAAA-MM-JJTHH:MM (année ${'{YEAR}'} si absente), sinon "".
 - sport parmi : ${SPORTS.join(', ')} (déduis-le des icônes ou des noms si besoin).
-- shownStatus : "pending", "won", "lost", "void" ou "" selon ce qui est affiché.`;
+- shownStatus : "pending", "won", "lost", "void" ou "unknown" selon ce qui est affiché.
+- Un pari « MyCombi » / « bet builder » (plusieurs choix sur un même match, une seule cote) : une sélection par choix, odds = 0 pour chacune, et totalOdds = la cote affichée.`;
 
 const READ_SCHEMA = {
   type: 'OBJECT',
@@ -32,12 +33,13 @@ const READ_SCHEMA = {
     bookmaker: { type: 'STRING' }, sport: { type: 'STRING', enum: SPORTS }, competition: { type: 'STRING' },
     stake: { type: 'NUMBER' }, totalOdds: { type: 'NUMBER' }, potentialReturn: { type: 'NUMBER' },
     currency: { type: 'STRING', enum: ['€', '$'] }, eventDate: { type: 'STRING' }, ref: { type: 'STRING' },
-    shownStatus: { type: 'STRING', enum: ['pending', 'won', 'lost', 'void', ''] },
+    shownStatus: { type: 'STRING', enum: ['pending', 'won', 'lost', 'void', 'unknown'] },
     selections: { type: 'ARRAY', items: { type: 'OBJECT', properties: { event: { type: 'STRING' }, market: { type: 'STRING' }, pick: { type: 'STRING' }, odds: { type: 'NUMBER' } }, required: ['event', 'pick', 'odds'] } },
   },
   required: ['kind', 'stake', 'totalOdds', 'potentialReturn', 'selections', 'sport', 'bookmaker'],
 };
 
+export { READ_SCHEMA };
 export function readRequest(imageB64, mime = 'image/jpeg', now = new Date()) {
   return {
     contents: [{ role: 'user', parts: [{ inline_data: { mime_type: mime, data: imageB64 } }, { text: READ_PROMPT.replace('{YEAR}', String(now.getFullYear())) }] }],

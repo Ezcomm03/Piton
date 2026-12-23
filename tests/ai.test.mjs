@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readRequest, normalizeRead, checkRequest, checkPrompt, parseCheck, proposeFromAi, sourcesOf, responseText, callGemini, READ_MODEL, CHECK_MODEL } from '../server/ai.js';
+import { READ_SCHEMA, readRequest, normalizeRead, checkRequest, checkPrompt, parseCheck, proposeFromAi, sourcesOf, responseText, callGemini, READ_MODEL, CHECK_MODEL } from '../server/ai.js';
 
 test('lecture : la demande envoie l\'image et attend du JSON', () => {
   const r = readRequest('QUJD', 'image/png', new Date('2026-12-23T10:00:00Z'));
@@ -73,4 +73,14 @@ test('appel : la clé part dans l\'en-tête, jamais dans l\'adresse ; limite gra
   assert.equal(seen.init.headers['x-goog-api-key'], 'SECRET');
   const limited = async () => ({ ok: false, status: 429, json: async () => ({ error: { message: 'quota' } }) });
   await assert.rejects(callGemini('m', {}, 'k', limited), /Limite gratuite/);
+});
+
+test('schéma accepté par Gemini : aucune valeur vide dans les listes', () => {
+  const walk = (o) => { if (!o || typeof o !== 'object') return; if (Array.isArray(o.enum)) for (const v of o.enum) assert.ok(String(v).length > 0, 'valeur vide dans enum'); Object.values(o).forEach(walk); };
+  walk(READ_SCHEMA);
+});
+test('lecture : MyCombi (une seule cote pour plusieurs choix)', () => {
+  const t = normalizeRead({ kind: 'ticket', bookmaker: 'Betclic', sport: 'Basketball', stake: 5, totalOdds: 1.74, potentialReturn: 8.7, shownStatus: 'unknown',
+    selections: [{ event: 'Kendrick Nunn', market: 'Points du joueur', pick: '+ de 9,5', odds: 0 }, { event: 'Filip Petrusev', market: 'Rebonds du joueur', pick: '+ de 2,5', odds: 0 }] });
+  assert.equal(t.fields.totalOdds, 1.74); assert.equal(t.fields.shownStatus, ''); assert.equal(t.selections.length, 2);
 });
