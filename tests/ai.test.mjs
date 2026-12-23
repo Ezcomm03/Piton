@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { findPrompt, findRequest, parseFind, READ_SCHEMA, readRequest, normalizeRead, checkRequest, checkPrompt, parseCheck, proposeFromAi, sourcesOf, responseText, callGemini, READ_MODEL, CHECK_MODEL } from '../server/ai.js';
+import { geminiError, findPrompt, findRequest, parseFind, READ_SCHEMA, readRequest, normalizeRead, checkRequest, checkPrompt, parseCheck, proposeFromAi, sourcesOf, responseText, callGemini, READ_MODEL, CHECK_MODEL } from '../server/ai.js';
 
 test('lecture : la demande envoie l\'image et attend du JSON', () => {
   const r = readRequest('QUJD', 'image/png', new Date('2026-12-23T10:00:00Z'));
@@ -97,4 +97,11 @@ test('trouver le match : demande avec précision de l\'utilisateur, réponse lue
 });
 test('résultat : la précision de l\'utilisateur est transmise', () => {
   assert.match(checkPrompt({ selections: [{ event: 'A - B', pick: 'A' }], hint: 'match retour' }), /Précision de l'utilisateur : match retour/);
+});
+
+test('erreurs Google traduites', () => {
+  assert.match(geminiError(400, 'This model models/gemini-2.5-flash-lite is no longer available to new users.'), /pas gratuite/);
+  assert.match(geminiError(429, 'Quota exceeded for metric: grounding, limit: 0'), /pas gratuite/);
+  assert.match(geminiError(429, 'Resource exhausted'), /Limite gratuite/);
+  assert.match(geminiError(500, ''), /indisponible/);
 });

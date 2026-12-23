@@ -337,8 +337,8 @@ async function refreshScores({ force = false } = {}) {
     }
     if (await aiAvailable()) {
       for (const t of list) {
-        if (!t.aiFind && !liveScores.get(t.id)?.results.some((x) => x.game)) {
-          try { await aiFind(t); linked = true; } catch (e) { if (/Limite/.test(e.message)) break; }
+        if (!t.aiFind && !liveScores.get(t.id)?.results.some((x) => x.game) && !(t.aiFindErr > Date.now() - 6 * 3600e3)) {
+          try { await aiFind(t); linked = true; } catch (e) { t.aiFindErr = Date.now(); aiLastError = e.message; linked = true; if (/Limite|pas gratuite/.test(e.message)) break; }
         }
       }
       for (const t of list) {
@@ -400,7 +400,8 @@ function scoreSection(t) {
       <textarea id="ai-hint" rows="2" placeholder="Ex. : Euroligue, match à Dubaï ce soir. Francisco joue au Panathinaïkos.">${esc(t.aiHint || '')}</textarea></label>
       <button class="btn small" data-act="ai-find" data-id="${t.id}">🔎 ${f ? 'Relancer la recherche' : 'Chercher le match'}</button></div>`;
   const matchBlock = !aiState ? '' : `<div class="sec">Le match</div><section class="card">
-    ${!f ? '<div class="match-ai"><div class="mi">…</div><div class="grow"><b>L\'IA va chercher le match</b><div class="small muted">Dans quelques secondes, ou touche le bouton.</div></div></div>'
+    ${!f && t.aiFindErr ? `<div class="match-ai ko"><div class="mi">!</div><div class="grow"><b>Recherche impossible pour l'instant</b><div class="small muted">${esc(aiLastError || 'L\'IA n\'a pas répondu.')}</div></div></div>`
+      : !f ? '<div class="match-ai"><div class="mi">…</div><div class="grow"><b>L\'IA va chercher le match</b><div class="small muted">Dans quelques secondes, ou touche le bouton.</div></div></div>'
       : f.found ? `<div class="match-ai ok"><div class="mi">✓</div><div class="grow"><b>Match trouvé</b>
           <div class="small">${esc([f.home && f.away ? `${f.home} - ${f.away}` : '', f.competition].filter(Boolean).join(' · '))}</div>
           <div class="small muted">${f.date ? esc(fmtDateTime(f.date)) : ''}${stLbl[f.status] || ''}</div>${f.note ? `<div class="tiny faint">${esc(f.note)}</div>` : ''}</div></div>`
@@ -446,6 +447,7 @@ async function pushApi(path, body) {
   return data;
 }
 // ---------------- IA (Gemini gratuit, via ton serveur) ----------------
+let aiLastError = '';
 let aiState = null; // null = pas encore demandé au serveur
 const aiOn = () => S.settings.aiOff !== true;
 async function aiAvailable() {
@@ -688,6 +690,7 @@ const serverSettings = () => `<section class="card"><h3>Ton serveur Piton</h3>
   <section class="card"><h3>IA (Google Gemini, gratuit)</h3>
     <p class="small">${!aiOn() ? 'Désactivée.' : aiState ? '<span class="pos">Active ✓</span> : elle lit tes captures et cherche les résultats sur Google.' : aiState === false ? 'Pas encore configurée sur ton serveur (clé Gemini manquante).' : 'Vérification…'}</p>
     <p class="tiny faint">Avec l'IA, tes captures de tickets et tes paris sont envoyés à Google. Offre gratuite : Google peut s'en servir pour améliorer ses produits. Piton propose toujours, c'est toi qui confirmes.</p>
+    ${/pas gratuite/.test(aiLastError) ? '<p class="tiny warn-txt">Google ne donne plus la recherche Google gratuite aux nouveaux comptes. La lecture des captures reste gratuite. Pour la recherche des matchs et des résultats, il faut activer la facturation sur Google AI Studio : les 5 000 premières recherches du mois sont offertes, et Piton se limite à 150 par jour.</p>' : ''}
     <button class="btn small" data-act="toggle-ai">${aiOn() ? 'Désactiver l\'IA' : 'Activer l\'IA'}</button></section>`;
 
 // ---------------- Écrans ----------------
@@ -1856,7 +1859,7 @@ document.addEventListener('click', async (e) => {
       t.aiHint = ($('#ai-hint')?.value || '').trim().slice(0, 300);
       toast('L\'IA cherche le match…', 2500);
       try { await aiFind(t); await persist(); render(); toast(t.aiFind.found ? 'Match trouvé ✓' : 'Pas sûr : précise-lui un détail.', 3500); }
-      catch (e) { toast(e.message, 4000); }
+      catch (e) { t.aiFindErr = Date.now(); aiLastError = e.message; render(); toast(e.message, 4000); }
       break;
     }
     case 'ai-check': {

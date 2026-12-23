@@ -9,7 +9,7 @@ export const API = 'https://generativelanguage.googleapis.com/v1beta/models';
 // - lecture d'image : Flash-Lite de 3e génération ;
 // - recherche Google : seuls les modèles 2.5 ont la recherche dans l'offre gratuite (500 par jour).
 export const READ_MODEL = 'gemini-3.1-flash-lite';
-export const CHECK_MODEL = 'gemini-2.5-flash-lite';
+export const CHECK_MODEL = 'gemini-3.5-flash-lite'; // 2.5 fermé aux nouveaux comptes (déc. 2026)
 
 export const SPORTS = ['Football', 'Tennis', 'Basketball', 'Hockey', 'Rugby', 'Football US', 'Baseball', 'MMA / Boxe', 'Golf', 'Autre'];
 export const OUTCOMES = ['won', 'lost', 'void', 'unknown'];
@@ -154,12 +154,19 @@ export function parseFind(text) {
 }
 
 // ---------------- Appel ----------------
+/** Messages d'erreur de Google traduits en français. */
+export function geminiError(status, msg) {
+  const noSearch = /search|grounding|billing|free[ _-]?tier|limit: ?0\b|not available|no longer available/i.test(msg);
+  if (noSearch) return 'La recherche Google de l\'IA n\'est pas gratuite sur ton compte Google. Voir Réglages › IA.';
+  if (status === 429) return 'Limite gratuite de l\'IA atteinte pour aujourd\'hui. Réessaie demain.';
+  if (status === 400 || status === 403) return `L'IA a refusé la demande (${msg.slice(0, 120) || status}).`;
+  return `IA momentanément indisponible (${status}).`;
+}
 export async function callGemini(model, body, key, fetchImpl = fetch, base = API) {
   const res = await fetchImpl(`${base}/${model}:generateContent`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = data?.error?.message || `Erreur ${res.status}`;
-    const err = new Error(res.status === 429 ? 'Limite gratuite de l\'IA atteinte pour aujourd\'hui. Réessaie demain.' : msg);
+    const err = new Error(geminiError(res.status, data?.error?.message || ''));
     err.status = res.status; throw err;
   }
   return data;

@@ -9,7 +9,7 @@ import { boardsNeeded, boardUrl, parseScoreboard, computeMessages, pruneSent, ne
 import { READ_MODEL, CHECK_MODEL, readRequest, normalizeRead, checkRequest, findRequest, parseFind, responseText, sourcesOf, parseCheck, proposeFromAi, callGemini } from './ai.js';
 
 // L'IA gratuite a des limites par jour : on garde de la marge (la recherche Google est limitée à 500 par jour).
-const AI_LIMITS = { read: 150, check: 300 };
+const AI_LIMITS = { read: 150, check: 150 }; // 150 recherches/jour max = moins de 5 000/mois (quota de recherches offert par Google)
 const MAX_IMAGE = 4 * 1024 * 1024; // image en base64
 async function aiBudget(env, kind) {
   const key = `ai:${kind}:${new Date().toISOString().slice(0, 10)}`;
