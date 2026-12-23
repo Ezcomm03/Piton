@@ -1047,7 +1047,9 @@ views.ticket = (id) => {
     <div class="sec">Résultat</div>
     <p class="small muted" style="margin-top:-4px">Indique ce qu'affiche ${esc(t.bookmaker || 'ton bookmaker')}. Pas sûr ? « À vérifier » : rien n'est compté.</p>
     <div class="settle">${resBtn('won', 'Gagné')}${resBtn('lost', 'Perdu')}${resBtn('void', 'Remboursé')}${resBtn('cashout', 'Cash-out')}${resBtn('review', 'À vérifier')}${resBtn('pending', 'En cours')}</div>
-    ${t.imageId ? `<details class="fold"><summary>Capture d'origine</summary><div class="fold-body"><div class="shot"><img data-img="${t.imageId}" alt="Capture"></div></div></details>` : ''}
+    ${t.imageId ? `<details class="fold"><summary>Capture du ticket</summary><div class="fold-body"><div class="shot"><img data-img="${t.imageId}" alt="Capture"></div><button class="btn small ghost mt" data-act="attach-image" data-id="${id}">Remplacer la capture</button></div></details>`
+      : `<button class="btn block ghost mt" data-act="attach-image" data-id="${id}">📎 Joindre la capture du ticket</button>`}
+    <input type="file" accept="image/*" id="attach-input" data-id="${id}" hidden>
     <details class="fold"><summary>Historique du pari <small>· ${logs.length}</small></summary><div class="fold-body"><div class="list">${logs.map((l) => `<div class="item small"><div class="grow">${esc(l.action.replace(/_/g, ' '))}${l.summary ? ` — <span class="muted">${esc(l.summary)}</span>` : ''}</div><div class="muted tiny">${fmtDateTime(l.date)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div></div></details>
     <button class="btn danger ghost block mt" data-act="delete-ticket" data-id="${id}">Supprimer ce pari</button>`;
 };
@@ -1333,6 +1335,22 @@ function bmMoveSheet(k, type) {
       toast(`${isW ? 'Retrait' : 'Dépôt'} de ${balTxt(v)} noté chez ${a.name}.`); return true;
     },
   });
+}
+
+// ---------------- Joindre une capture à un pari existant ----------------
+async function attachImage(t, file) {
+  if (!t || !file || !file.type?.startsWith('image/')) return;
+  const hash = await db.sha256(file);
+  const other = S.tickets.find((x) => x.id !== t.id && x.imageHash === hash);
+  if (other) { toast(`Cette capture est déjà jointe à « ${ticketTitle(other)} ».`, 4000); return; }
+  const old = t.imageId;
+  const imageId = uid('img');
+  await db.putImage(imageId, file);
+  t.imageId = imageId; t.imageHash = hash;
+  if (old) await db.deleteImage(old);
+  log(old ? 'capture_remplacée' : 'capture_jointe', { ticketId: t.id, bankrollId: t.bankrollId, summary: ticketTitle(t) });
+  await persist(); render();
+  toast(old ? 'Capture remplacée ✓' : 'Capture jointe ✓ (rien d\'autre n\'a changé)');
 }
 
 // ---------------- Archiver une montante ----------------
@@ -1814,6 +1832,7 @@ document.addEventListener('click', async (e) => {
       draft = { ...JSON.parse(JSON.stringify(t)), editId: id, fromScan: false, bankrollId: t.bankrollId || 'none', confidence: {} };
       location.hash = '#/scan'; break;
     }
+    case 'attach-image': $('#attach-input')?.click(); break;
     case 'delete-ticket': {
       const t = tk(id);
       const ok = await confirmSheet({ title: 'Supprimer ce ticket ?', body: '<p>Son impact financier sera annulé par des écritures inverses (tracées dans le journal). La capture sera supprimée.</p>', ok: 'Supprimer', danger: true });
@@ -1906,6 +1925,7 @@ document.addEventListener('click', async (e) => {
 });
 
 document.addEventListener('change', async (e) => {
+  if (e.target.id === 'attach-input') { await attachImage(tk(e.target.dataset.id), e.target.files?.[0]); e.target.value = ''; return; }
   const inp = e.target.closest('[data-input]');
   if (inp?.dataset.input === 'pick') { await enqueue([...inp.files]); inp.value = ''; }
   if (inp?.dataset.input === 'import') {
