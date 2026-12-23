@@ -335,15 +335,15 @@ async function refreshScores({ force = false } = {}) {
       r.results.forEach((x, i) => { const s = t.selections[i]; if (x.link && !s.espn) { s.espn = x.link; linked = true; } });
       liveScores.set(t.id, { ...r, at: Date.now() });
     }
-    if (await aiAvailable()) {
+    if (await aiAvailable() && aiSearch()) {
       for (const t of list) {
         if (!t.aiFind && !liveScores.get(t.id)?.results.some((x) => x.game) && !(t.aiFindErr > Date.now() - 6 * 3600e3)) {
-          try { await aiFind(t); linked = true; } catch (e) { t.aiFindErr = Date.now(); aiLastError = e.message; linked = true; if (/Limite|pas gratuite/.test(e.message)) break; }
+          try { await aiFind(t); linked = true; } catch (e) { t.aiFindErr = Date.now(); aiLastError = e.message; linked = true; if (aiSearchRefused(e) || /Limite/.test(e.message)) break; }
         }
       }
       for (const t of list) {
         if (liveScores.get(t.id)?.proposal?.status || !aiDue(t)) continue;
-        try { await aiCheck(t); linked = true; } catch (e) { if (/Limite/.test(e.message)) break; }
+        try { await aiCheck(t); linked = true; } catch (e) { if (aiSearchRefused(e)) { linked = true; break; } if (/Limite/.test(e.message)) break; }
       }
     }
     list.forEach(mergeAi);
@@ -399,7 +399,7 @@ function scoreSection(t) {
   const hintBox = `<div class="hint-box"><label class="small">Aide l'IA <span class="muted">(facultatif)</span>
       <textarea id="ai-hint" rows="2" placeholder="Ex. : Euroligue, match à Dubaï ce soir. Francisco joue au Panathinaïkos.">${esc(t.aiHint || '')}</textarea></label>
       <button class="btn small" data-act="ai-find" data-id="${t.id}">🔎 ${f ? 'Relancer la recherche' : 'Chercher le match'}</button></div>`;
-  const matchBlock = !aiState ? '' : `<div class="sec">Le match</div><section class="card">
+  const matchBlock = !aiSearch() ? '' : `<div class="sec">Le match</div><section class="card">
     ${!f && t.aiFindErr ? `<div class="match-ai ko"><div class="mi">!</div><div class="grow"><b>Recherche impossible pour l'instant</b><div class="small muted">${esc(aiLastError || 'L\'IA n\'a pas répondu.')}</div></div></div>`
       : !f ? '<div class="match-ai"><div class="mi">…</div><div class="grow"><b>L\'IA va chercher le match</b><div class="small muted">Dans quelques secondes, ou touche le bouton.</div></div></div>'
       : f.found ? `<div class="match-ai ok"><div class="mi">✓</div><div class="grow"><b>Match trouvé</b>
@@ -410,11 +410,11 @@ function scoreSection(t) {
   </section>`;
   const aiRows = ai ? ai.results.map((x, i) => `<div class="item"><div class="grow"><div>${esc(t.selections[i]?.event || '—')}${x.score ? ` · <b>${esc(x.score)}</b>` : ''}</div>
       <div class="small muted">${esc(t.selections[i]?.pick || '')} : <b>${x.outcome ? OUT_LABEL[x.outcome] : 'pas encore trouvé'}</b>${x.why ? ` — ${esc(x.why)}` : ''}</div></div></div>`).join('') : '';
-  const aiBlock = aiState ? `<div class="sec">Résultat par l'IA <button data-act="ai-check" data-id="${t.id}">Chercher maintenant</button></div>
+  const aiBlock = aiSearch() ? `<div class="sec">Résultat par l'IA <button data-act="ai-check" data-id="${t.id}">Chercher maintenant</button></div>
     ${ai ? `<div class="list">${aiRows}</div><p class="tiny faint">Dernière recherche : ${fmtDateTime(new Date(ai.at).toISOString())}${ai.sources.length ? ` · sources : ${ai.sources.map((x) => `<a href="${esc(x.uri)}" target="_blank" rel="noopener">${esc(x.title)}</a>`).join(', ')}` : ''}</p>`
       : '<p class="small muted">L\'IA cherchera le résultat sur Google environ 2 h 30 après le début du match.</p>'}` : '';
   return `${box}${matchBlock}
-    ${found || !aiState ? `<div class="sec">Score en direct <button data-act="score-refresh" data-id="${t.id}">Actualiser</button></div><div class="list">${rows}</div><p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.</p>` : ''}
+    ${found || !aiSearch() ? `<div class="sec">Score en direct <button data-act="score-refresh" data-id="${t.id}">Actualiser</button></div><div class="list">${rows}</div><p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.${found ? '' : ' Pas trouvé ? Indique le résultat toi-même plus bas.'}</p>` : ''}
     ${aiBlock}`;
 }
 /** Numéro du palier de ce pari dans sa montante (réglé : son rang ; en cours : le palier actuel). */
@@ -450,6 +450,9 @@ async function pushApi(path, body) {
 let aiLastError = '';
 let aiState = null; // null = pas encore demandé au serveur
 const aiOn = () => S.settings.aiOff !== true;
+/** Recherche Google par l'IA : coupée d'office si Google la refuse (offre gratuite). */
+const aiSearch = () => !!aiState && S.settings.aiSearchOff !== true;
+function aiSearchRefused(e) { if (/pas gratuite/.test(e.message)) { S.settings.aiSearchOff = true; return true; } return false; }
 async function aiAvailable() {
   if (!aiOn() || !pushServer() || !navigator.onLine) return false;
   if (!S.settings.pushToken) { pushToken(); await persist(); } // jeton de ce téléphone, gardé pour la suite
@@ -688,9 +691,9 @@ const serverSettings = () => `<section class="card"><h3>Ton serveur Piton</h3>
     <p class="small muted">Sert aux notifications, à la sauvegarde en ligne et à l'IA.</p>
     <label class="small">Adresse du serveur<input data-input="push-server" value="${esc(pushServer())}" placeholder="https://piton-notifs.….workers.dev"></label></section>
   <section class="card"><h3>IA (Google Gemini, gratuit)</h3>
-    <p class="small">${!aiOn() ? 'Désactivée.' : aiState ? '<span class="pos">Active ✓</span> : elle lit tes captures et cherche les résultats sur Google.' : aiState === false ? 'Pas encore configurée sur ton serveur (clé Gemini manquante).' : 'Vérification…'}</p>
+    <p class="small">${!aiOn() ? 'Désactivée.' : aiState ? (aiSearch() ? '<span class="pos">Active ✓</span> : elle lit tes captures et cherche les résultats sur Google.' : '<span class="pos">Active ✓</span> pour lire tes captures. Résultats : ESPN, ou à la main.') : aiState === false ? 'Pas encore configurée sur ton serveur (clé Gemini manquante).' : 'Vérification…'}</p>
     <p class="tiny faint">Avec l'IA, tes captures de tickets et tes paris sont envoyés à Google. Offre gratuite : Google peut s'en servir pour améliorer ses produits. Piton propose toujours, c'est toi qui confirmes.</p>
-    ${/pas gratuite/.test(aiLastError) ? '<p class="tiny warn-txt">Google ne donne plus la recherche Google gratuite aux nouveaux comptes. La lecture des captures reste gratuite. Pour la recherche des matchs et des résultats, il faut activer la facturation sur Google AI Studio : les 5 000 premières recherches du mois sont offertes, et Piton se limite à 150 par jour.</p>' : ''}
+    ${aiState && S.settings.aiSearchOff ? '<p class="tiny faint">Recherche des résultats sur Google coupée : Google ne l\'offre plus gratuitement aux nouveaux comptes. Si tu actives un jour la facturation sur Google AI Studio (5 000 recherches offertes par mois, Piton se limite à 150 par jour), touche « Réessayer ».</p><button class="btn small ghost" data-act="ai-search-retry">Réessayer la recherche Google</button> ' : ''}
     <button class="btn small" data-act="toggle-ai">${aiOn() ? 'Désactiver l\'IA' : 'Activer l\'IA'}</button></section>`;
 
 // ---------------- Écrans ----------------
@@ -1859,7 +1862,7 @@ document.addEventListener('click', async (e) => {
       t.aiHint = ($('#ai-hint')?.value || '').trim().slice(0, 300);
       toast('L\'IA cherche le match…', 2500);
       try { await aiFind(t); await persist(); render(); toast(t.aiFind.found ? 'Match trouvé ✓' : 'Pas sûr : précise-lui un détail.', 3500); }
-      catch (e) { t.aiFindErr = Date.now(); aiLastError = e.message; render(); toast(e.message, 4000); }
+      catch (e) { t.aiFindErr = Date.now(); aiLastError = e.message; aiSearchRefused(e); await persist(); render(); toast(e.message, 4000); }
       break;
     }
     case 'ai-check': {
@@ -1867,10 +1870,11 @@ document.addEventListener('click', async (e) => {
       if ($('#ai-hint')) t.aiHint = $('#ai-hint').value.trim().slice(0, 300);
       toast('L\'IA cherche le résultat…', 2500);
       try { await aiCheck(t); liveScores.delete(t.id); await persist(); await refreshScores({ force: true }); mergeAi(t); render(); toast(t.ai.proposal.status ? 'Résultat trouvé ✓' : (t.ai.proposal.why || 'Pas encore de résultat publié.'), 3500); }
-      catch (e) { toast(e.message, 4000); }
+      catch (e) { if (aiSearchRefused(e)) { await persist(); render(); } toast(e.message, 4000); }
       break;
     }
     case 'toggle-ai': S.settings.aiOff = aiOn(); await persist(); render(); break;
+    case 'ai-search-retry': S.settings.aiSearchOff = false; aiLastError = ''; for (const t of S.tickets) delete t.aiFindErr; await persist(); render(); refreshScores({ force: true }); toast('Recherche Google réactivée : nouvel essai…'); break;
     case 'score-refresh': toast('Recherche des scores…', 1500); await refreshScores({ force: true }); break;
     case 'score-reject': {
       const t = tk(id); const s = t.selections[Number(el.dataset.i)]; const x = liveScores.get(id)?.results[Number(el.dataset.i)];
