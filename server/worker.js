@@ -6,6 +6,18 @@
 // watch (tickets surveillés), sent (messages déjà envoyés), inbox (messages en attente de lecture),
 // bk:<id> (sauvegardes chiffrées sur le téléphone : illisibles ici, l'identifiant vient du code de récupération).
 import { boardsNeeded, boardUrl, parseScoreboard, computeMessages, pruneSent, newVapidKeys, sendPush } from './notify.js';
+import { READ_MODEL, CHECK_MODEL, readRequest, normalizeRead, checkRequest, responseText, sourcesOf, parseCheck, proposeFromAi, callGemini } from './ai.js';
+
+// L'IA gratuite a des limites par jour : on garde de la marge (la recherche Google est limitée à 500 par jour).
+const AI_LIMITS = { read: 150, check: 300 };
+const MAX_IMAGE = 4 * 1024 * 1024; // image en base64
+async function aiBudget(env, kind) {
+  const key = `ai:${kind}:${new Date().toISOString().slice(0, 10)}`;
+  const used = Number(await env.PITON.get(key)) || 0;
+  if (used >= AI_LIMITS[kind]) return false;
+  await env.PITON.put(key, String(used + 1), { expirationTtl: 3 * 86400 });
+  return true;
+}
 
 const SUBJECT = 'https://ezcomm03.github.io/Piton/'; // contact VAPID : l'adresse de l'appli
 
@@ -88,7 +100,7 @@ export default {
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
     try {
       switch (`${req.method} ${url.pathname}`) {
-        case 'GET /': return json({ app: 'Piton', ok: true, owner: !!(await env.PITON.get('owner')) });
+        case 'GET /': return json({ app: 'Piton', ok: true, owner: !!(await env.PITON.get('owner')), ai: !!env.GEMINI_API_KEY });
         case 'GET /vapid': return json({ publicKey: (await vapid(env)).publicKey });
         case 'POST /register': {
           if (!(await authorize(req, env, { claim: true }))) return json({ error: 'Ce serveur appartient déjà à un autre téléphone.' }, 403);
@@ -141,9 +153,32 @@ export default {
           if (!(await authorize(req, env))) return json({ error: 'Non autorisé' }, 403);
           return json(await tick(env));
         }
+        case 'POST /ai/read': {
+          if (!(await authorize(req, env))) return json({ error: 'Non autorisé' }, 403);
+          if (!env.GEMINI_API_KEY) return json({ error: 'IA non configurée sur le serveur' }, 501);
+          const { image, mime } = await req.json();
+          if (typeof image !== 'string' || !image || image.length > MAX_IMAGE) return json({ error: 'Image invalide ou trop lourde' }, 400);
+          if (!/^image\/(jpeg|png|webp)$/.test(mime || '')) return json({ error: 'Format d\'image non pris en charge' }, 400);
+          if (!(await aiBudget(env, 'read'))) return json({ error: 'Limite de lectures par l\'IA atteinte pour aujourd\'hui' }, 429);
+          const res = await callGemini(READ_MODEL, readRequest(image, mime), env.GEMINI_API_KEY, fetch, env.GEMINI_BASE || undefined); // GEMINI_BASE : tests locaux uniquement
+          let raw = null; try { raw = JSON.parse(responseText(res)); } catch { raw = null; }
+          if (!raw) return json({ error: 'Réponse de l\'IA illisible' }, 502);
+          return json({ ticket: normalizeRead(raw) });
+        }
+        case 'POST /ai/check': {
+          if (!(await authorize(req, env))) return json({ error: 'Non autorisé' }, 403);
+          if (!env.GEMINI_API_KEY) return json({ error: 'IA non configurée sur le serveur' }, 501);
+          const { ticket } = await req.json();
+          const sels = Array.isArray(ticket?.selections) ? ticket.selections.slice(0, 20) : [];
+          if (!sels.length) return json({ error: 'Ticket sans sélection' }, 400);
+          if (!(await aiBudget(env, 'check'))) return json({ error: 'Limite de recherches par l\'IA atteinte pour aujourd\'hui' }, 429);
+          const res = await callGemini(CHECK_MODEL, checkRequest({ ...ticket, selections: sels }), env.GEMINI_API_KEY, fetch, env.GEMINI_BASE || undefined); // GEMINI_BASE : tests locaux uniquement
+          const results = parseCheck(responseText(res), sels.length);
+          return json({ results, proposal: proposeFromAi(results, sels.length > 1), sources: sourcesOf(res) });
+        }
         default: return json({ error: 'Introuvable' }, 404);
       }
-    } catch (e) { return json({ error: String(e.message || e) }, 500); }
+    } catch (e) { return json({ error: String(e.message || e) }, e.status === 429 ? 429 : 500); }
   },
   async scheduled(_event, env, ctx) {
     ctx.waitUntil(tick(env));

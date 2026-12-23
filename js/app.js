@@ -194,7 +194,7 @@ function alertsFor() {
   }
   for (const t of S.tickets) {
     if (t.status === TICKET_STATUS.REVIEW) out.push({ level: 'o', icon: '!', href: `#/t/${t.id}`, t: 'Résultat à vérifier', d: esc(ticketTitle(t)) });
-    else if (t.status === TICKET_STATUS.PENDING && t.eventDate && !liveScores.get(t.id)?.results.some((x) => x.game)) {
+    else if (t.status === TICKET_STATUS.PENDING && t.eventDate && !liveScores.get(t.id)?.proposal?.status && !liveScores.get(t.id)?.results.some((x) => x.game)) {
       const ev = new Date(t.eventDate).getTime();
       if (ev && now - ev > 3 * 3600e3) out.push({ level: 'v', icon: '⏱', href: `#/t/${t.id}`, t: 'Match sans doute terminé', d: `${esc(ticketTitle(t))} · indique le résultat de ${esc(t.bookmaker || 'ton bookmaker')}` });
     }
@@ -335,6 +335,13 @@ async function refreshScores({ force = false } = {}) {
       r.results.forEach((x, i) => { const s = t.selections[i]; if (x.link && !s.espn) { s.espn = x.link; linked = true; } });
       liveScores.set(t.id, { ...r, at: Date.now() });
     }
+    if (await aiAvailable()) {
+      for (const t of list) {
+        if (liveScores.get(t.id)?.proposal?.status || !aiDue(t)) continue;
+        try { await aiCheck(t); linked = true; } catch (e) { if (/Limite/.test(e.message)) break; }
+      }
+    }
+    list.forEach(mergeAi);
     if (linked) await persist();
     // On ne redessine pas sous les doigts de l'utilisateur (formulaire ou feuille ouverte).
     if (!draft && $('#sheet').hidden) render();
@@ -361,9 +368,9 @@ function stateText(g) {
 /** Petit badge sur les lignes de tickets. */
 function liveBadge(t) {
   const L = liveScores.get(t.id); if (!L || isSettled(t.status)) return '';
+  if (L.proposal.status) return `<div class="small pos">Résultat trouvé : ${OUT_LABEL[L.proposal.status]} ?</div>`;
   const r = L.results.find((x) => x.game);
   if (!r) return '';
-  if (L.proposal.status) return `<div class="small pos">Résultat trouvé : ${OUT_LABEL[L.proposal.status]} ?</div>`;
   if (r.game.state === 'in') return `<div class="small live">● ${scoreText(r)} · ${esc(r.game.detail)}</div>`;
   return '';
 }
@@ -377,11 +384,19 @@ function scoreSection(t) {
       ${x.game ? `<button class="btn small ghost" data-act="score-reject" data-id="${t.id}" data-i="${i}" title="Ce n'est pas le bon match">✕</button>` : (x.sel.espnReject || []).length ? `<button class="btn small ghost" data-act="score-unreject" data-id="${t.id}" data-i="${i}">Remettre</button>` : ''}</div>`).join('');
   const p = L.proposal;
   const box = p.status ? `<section class="card proposal">
-      <div><b>Résultat trouvé : ${OUT_LABEL[p.status]}</b>${p.why ? `<div class="small muted">${esc(p.why)}</div>` : ''}</div>
+      <div><b>Résultat trouvé : ${OUT_LABEL[p.status]}</b>${p.why ? `<div class="small muted">${esc(p.why)}</div>` : ''}${p.by === 'ai' ? '<div class="tiny faint">Trouvé par l\'IA avec une recherche Google</div>' : ''}</div>
       <p class="small muted">Vérifie que c'est bien ce qu'affiche ${esc(t.bookmaker || 'ton bookmaker')}, puis confirme. Rien n'est enregistré sans toi.</p>
       <button class="btn primary" data-act="settle" data-id="${t.id}" data-s="${p.status}">Confirmer : ${OUT_LABEL[p.status]}</button></section>` : '';
-  return `<h3>Score <button class="btn small ghost" data-act="score-refresh" data-id="${t.id}">Actualiser</button></h3>${box}<div class="list">${rows}</div>
-    <p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.</p>`;
+  const found = L.results.some((x) => x.game);
+  const ai = t.ai;
+  const aiRows = ai ? ai.results.map((x, i) => `<div class="item"><div class="grow"><div>${esc(t.selections[i]?.event || '—')}${x.score ? ` · <b>${esc(x.score)}</b>` : ''}</div>
+      <div class="small muted">${esc(t.selections[i]?.pick || '')} : <b>${x.outcome ? OUT_LABEL[x.outcome] : 'pas encore trouvé'}</b>${x.why ? ` — ${esc(x.why)}` : ''}</div></div></div>`).join('') : '';
+  const aiBlock = aiState ? `<div class="sec">Recherche par l'IA <button data-act="ai-check" data-id="${t.id}">Chercher maintenant</button></div>
+    ${ai ? `<div class="list">${aiRows}</div><p class="tiny faint">Dernière recherche : ${fmtDateTime(new Date(ai.at).toISOString())}${ai.sources.length ? ` · sources : ${ai.sources.map((x) => `<a href="${esc(x.uri)}" target="_blank" rel="noopener">${esc(x.title)}</a>`).join(', ')}` : ''}</p>`
+      : '<p class="small muted">L\'IA cherchera le résultat sur Google environ 2 h 30 après le début du match.</p>'}` : '';
+  return `<h3>Score <button class="btn small ghost" data-act="score-refresh" data-id="${t.id}">Actualiser</button></h3>${box}
+    ${found || !ai ? `<div class="list">${rows}</div><p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.</p>` : ''}
+    ${aiBlock}`;
 }
 const scoreVisible = (t) => scoresOn() && !isSettled(t.status) && (t.selections || []).length > 0;
 
@@ -406,6 +421,46 @@ async function pushApi(path, body) {
   if (!res.ok) throw new Error(data.error || `Erreur ${res.status}`);
   return data;
 }
+// ---------------- IA (Gemini gratuit, via ton serveur) ----------------
+let aiState = null; // null = pas encore demandé au serveur
+const aiOn = () => S.settings.aiOff !== true;
+async function aiAvailable() {
+  if (!aiOn() || !pushServer() || !S.settings.pushToken || !navigator.onLine) return false;
+  if (aiState !== null) return aiState;
+  try { const d = await (await fetch(`${pushServer()}/`)).json(); aiState = !!d.ai; } catch { return false; }
+  return aiState;
+}
+/** Capture réduite (texte toujours lisible) et convertie en JPEG base64 pour l'IA. */
+async function imageForAi(blob) {
+  const bmp = await createImageBitmap(blob);
+  const k = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas'); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  const jpg = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.85));
+  const buf = new Uint8Array(await jpg.arrayBuffer());
+  let s = ''; for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  return { image: btoa(s), mime: 'image/jpeg' };
+}
+/** L'IA cherche le résultat environ 2 h 30 après le début, puis réessaie (40 min, puis 4 h), pendant 4 jours. */
+function aiDue(t, now = Date.now()) {
+  const start = new Date(t.eventDate || t.createdAt || 0).getTime();
+  if (!start || now < start + (t.eventDate ? 2.5 : 3) * 3600e3 || now > start + 4 * 864e5) return false;
+  const x = t.ai; if (!x) return true;
+  if (x.proposal?.status) return false;
+  return now - x.at > (x.tries < 6 ? 40 * 60e3 : 4 * 3600e3);
+}
+async function aiCheck(t) {
+  const selections = t.selections.map(({ event, market, pick }) => ({ event, market, pick }));
+  const r = await pushApi('/ai/check', { ticket: { sport: t.sport, competition: t.competition, eventDate: t.eventDate, createdAt: t.createdAt, selections } });
+  t.ai = { at: Date.now(), tries: (t.ai?.tries || 0) + 1, results: r.results, proposal: r.proposal, sources: r.sources || [] };
+}
+/** Ajoute la proposition de l'IA quand ESPN n'a rien trouvé. */
+function mergeAi(t) {
+  const L = liveScores.get(t.id) || { results: [], proposal: { status: null } };
+  if (!L.proposal.status && t.ai?.proposal?.status) L.proposal = { ...t.ai.proposal, by: 'ai' };
+  liveScores.set(t.id, L);
+}
+
 const isInstalled = () => window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone === true;
 
 async function enablePush() {
@@ -593,8 +648,12 @@ function backupSettings() {
 }
 
 const serverSettings = () => `<section class="card"><h3>Ton serveur Piton</h3>
-    <p class="small muted">Sert aux notifications et à la sauvegarde en ligne.</p>
-    <label class="small">Adresse du serveur<input data-input="push-server" value="${esc(pushServer())}" placeholder="https://piton-notifs.….workers.dev"></label></section>`;
+    <p class="small muted">Sert aux notifications, à la sauvegarde en ligne et à l'IA.</p>
+    <label class="small">Adresse du serveur<input data-input="push-server" value="${esc(pushServer())}" placeholder="https://piton-notifs.….workers.dev"></label></section>
+  <section class="card"><h3>IA (Google Gemini, gratuit)</h3>
+    <p class="small">${!aiOn() ? 'Désactivée.' : aiState ? '<span class="pos">Active ✓</span> : elle lit tes captures et cherche les résultats sur Google.' : aiState === false ? 'Pas encore configurée sur ton serveur (clé Gemini manquante).' : 'Vérification…'}</p>
+    <p class="tiny faint">Avec l'IA, tes captures de tickets et tes paris sont envoyés à Google. Offre gratuite : Google peut s'en servir pour améliorer ses produits. Piton propose toujours, c'est toi qui confirmes.</p>
+    <button class="btn small" data-act="toggle-ai">${aiOn() ? 'Désactiver l\'IA' : 'Activer l\'IA'}</button></section>`;
 
 // ---------------- Écrans ----------------
 const views = {};
@@ -1100,7 +1159,7 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
-  <p class="small muted center">Piton v1.4.3 · usage personnel</p>`;
+  <p class="small muted center">Piton v1.5 · usage personnel</p>`;
 
 // ---------------- Bookmakers ----------------
 /** Champ « chez quel bookmaker » pour un mouvement d'argent d'une montante. */
@@ -1525,8 +1584,14 @@ async function nextInQueue() {
   }
   render();
   setScanStatus('Analyse de la capture…');
-  let text = ''; let parsed;
-  try {
+  let text = ''; let parsed = null;
+  if (await aiAvailable()) {
+    try {
+      setScanStatus('Lecture par l\'IA…');
+      ({ ticket: parsed } = await pushApi('/ai/read', await imageForAi(item.blob)));
+    } catch (e) { parsed = null; toast(`IA indisponible (${e.message}) : lecture classique.`, 4000); }
+  }
+  if (!parsed) try {
     const { recognize } = await import('./ocr.js');
     ({ text } = await recognize(item.blob, setScanStatus));
     parsed = parseTicketText(text);
@@ -1732,6 +1797,14 @@ document.addEventListener('click', async (e) => {
     }
     case 'hist-tab': histFilter.tab = el.dataset.tab; render(); break;
     case 'bm-add': bmAddSheet(); break;
+    case 'ai-check': {
+      const t = tk(id); if (!t) break;
+      toast('L\'IA cherche le résultat…', 2500);
+      try { await aiCheck(t); liveScores.delete(t.id); await persist(); await refreshScores({ force: true }); mergeAi(t); render(); toast(t.ai.proposal.status ? 'Résultat trouvé ✓' : (t.ai.proposal.why || 'Pas encore de résultat publié.'), 3500); }
+      catch (e) { toast(e.message, 4000); }
+      break;
+    }
+    case 'toggle-ai': S.settings.aiOff = aiOn(); await persist(); render(); break;
     case 'score-refresh': toast('Recherche des scores…', 1500); await refreshScores({ force: true }); break;
     case 'score-reject': {
       const t = tk(id); const s = t.selections[Number(el.dataset.i)]; const x = liveScores.get(id)?.results[Number(el.dataset.i)];
@@ -1825,6 +1898,7 @@ window.addEventListener('hashchange', () => { closeSheet(); render(); window.scr
   S = await db.loadState();
   db.requestPersist();
   render();
+  aiAvailable().then((ok) => { if (ok && location.hash.startsWith('#/settings')) render(); });
   refreshScores({ force: true });
   setInterval(() => { if (document.visibilityState === 'visible') refreshScores(); }, 60e3);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshScores(); else { clearTimeout(backupTimer); backupNow(); } });
