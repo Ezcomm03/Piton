@@ -86,7 +86,7 @@ export function checkPrompt(ticket, now = new Date()) {
   const lines = (ticket.selections || []).slice(0, 20).map((x, i) => `${i + 1}. Match/épreuve : ${s(x.event)} | Pari : ${s(x.market, 60) || '—'} | Choix : ${s(x.pick)}`);
   return `Nous sommes le ${now.toISOString().slice(0, 10)}. Trouve sur Google le résultat réel de ce pari sportif (${s(ticket.sport, 30) || 'sport à déduire'}${ticket.competition ? `, ${s(ticket.competition, 60)}` : ''}, ${when}).
 ${lines.join('\n')}
-
+${ticket.hint ? `Précision de l'utilisateur : ${s(ticket.hint, 300)}\n` : ''}
 Pour chaque sélection, dis si le choix est gagnant ("won"), perdant ("lost"), remboursé/annulé ("void", ex. joueur absent, match reporté) ou inconnu ("unknown" si le match n'est pas terminé, introuvable, ou si tu as le moindre doute).
 Règles : base-toi uniquement sur des résultats publiés et vérifiables ; pour un buteur, vérifie la liste officielle des buteurs ; « ou remplaçant » ne change rien si le joueur a joué. Ne devine jamais.
 Réponds UNIQUEMENT avec un bloc JSON, sans texte autour :
@@ -128,6 +128,29 @@ export function proposeFromAi(results, isCombo) {
   if (results.every((r) => r.outcome === 'void')) return { status: 'void', why: results[0].why };
   if (results.some((r) => r.outcome === 'void')) return { status: 'review', why: 'Une sélection remboursée : le gain change, vérifie-le chez le bookmaker' };
   return { status: 'won', why: isCombo ? 'Toutes les sélections gagnées' : results[0].why };
+}
+
+// ---------------- 3. Trouver le match avant le début ----------------
+export function findPrompt(ticket, now = new Date()) {
+  const lines = (ticket.selections || []).slice(0, 20).map((x, i) => `${i + 1}. ${s(x.event)} | ${s(x.market, 60) || '—'} | ${s(x.pick)}`);
+  return `Nous sommes le ${now.toISOString().slice(0, 10)}. Un parieur a ce ticket (${s(ticket.sport, 30) || 'sport à déduire'}${ticket.competition ? `, ${s(ticket.competition, 60)}` : ''}${ticket.bookmaker ? `, chez ${s(ticket.bookmaker, 30)}` : ''}, pari placé le ${String(ticket.createdAt || '').slice(0, 10)}${ticket.eventDate ? `, match annoncé le ${ticket.eventDate.replace('T', ' à ')}` : ''}) :
+${lines.join('\n')}
+${ticket.hint ? `Précision de l'utilisateur : ${s(ticket.hint, 300)}\n` : ''}
+Cherche sur Google le match (ou l'épreuve) concerné, prévu aujourd'hui ou dans les jours qui viennent (ou tout juste joué). Vérifie que les joueurs cités jouent bien dans ces équipes.
+Réponds UNIQUEMENT avec un bloc JSON :
+{"found":true,"competition":"nom de la compétition","home":"équipe à domicile","away":"équipe à l'extérieur","date":"AAAA-MM-JJTHH:MM en heure de Paris","status":"scheduled|live|finished|postponed","note":"une phrase courte en français : ce que tu as trouvé ou ce qui manque"}
+Si tu n'es pas sûr du match, mets "found":false et explique dans note ce qu'il faudrait préciser.`;
+}
+export function findRequest(ticket, now = new Date()) {
+  return { contents: [{ role: 'user', parts: [{ text: findPrompt(ticket, now) }] }], tools: [{ google_search: {} }], generationConfig: { temperature: 0 } };
+}
+export function parseFind(text) {
+  const m = String(text || '').match(/\{[\s\S]*\}/);
+  let d = null; if (m) { try { d = JSON.parse(m[0]); } catch { d = null; } }
+  if (!d) return { found: false, note: 'Réponse de l\'IA illisible' };
+  const date = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s(d.date)) ? s(d.date) : '';
+  return { found: d.found === true, competition: s(d.competition, 60), home: s(d.home, 60), away: s(d.away, 60), date,
+    status: ['scheduled', 'live', 'finished', 'postponed'].includes(d.status) ? d.status : '', note: s(d.note, 200) };
 }
 
 // ---------------- Appel ----------------

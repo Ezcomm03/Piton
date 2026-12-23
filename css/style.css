@@ -385,3 +385,13 @@ input[type="datetime-local"]::-webkit-date-and-time-value, input[type="date"]::-
 .sa-del { background: #ff5d76; color: #fff; }
 .sa-back { background: var(--pista); color: var(--pista-ink); }
 .swipe.open .swipe-actions, .swipe.moving .swipe-actions { opacity: 1; }
+
+/* Le match trouvé par l'IA */
+.match-ai { display: flex; gap: 12px; align-items: flex-start; }
+.match-ai .mi { width: 34px; height: 34px; border-radius: 50%; flex: none; display: grid; place-items: center; font-weight: 800; background: var(--card3); color: var(--violet3); }
+.match-ai.ok .mi { background: var(--pista); color: var(--pista-ink); }
+.match-ai.ko .mi { background: rgba(255, 181, 92, .18); color: var(--orange); }
+.match-ai b { display: block; margin-bottom: 2px; }
+.hint-box { margin-top: 12px; display: grid; gap: 8px; }
+.hint-box textarea { width: 100%; min-height: 64px; resize: vertical; font: inherit; font-size: 15px; color: var(--text, #f3effe); background: var(--card2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-top: 6px; box-sizing: border-box; }
+.hint-box .btn { justify-self: start; }

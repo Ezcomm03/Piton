@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { READ_SCHEMA, readRequest, normalizeRead, checkRequest, checkPrompt, parseCheck, proposeFromAi, sourcesOf, responseText, callGemini, READ_MODEL, CHECK_MODEL } from '../server/ai.js';
+import { findPrompt, findRequest, parseFind, READ_SCHEMA, readRequest, normalizeRead, checkRequest, checkPrompt, parseCheck, proposeFromAi, sourcesOf, responseText, callGemini, READ_MODEL, CHECK_MODEL } from '../server/ai.js';
 
 test('lecture : la demande envoie l\'image et attend du JSON', () => {
   const r = readRequest('QUJD', 'image/png', new Date('2026-12-23T10:00:00Z'));
@@ -83,4 +83,18 @@ test('lecture : MyCombi (une seule cote pour plusieurs choix)', () => {
   const t = normalizeRead({ kind: 'ticket', bookmaker: 'Betclic', sport: 'Basketball', stake: 5, totalOdds: 1.74, potentialReturn: 8.7, shownStatus: 'unknown',
     selections: [{ event: 'Kendrick Nunn', market: 'Points du joueur', pick: '+ de 9,5', odds: 0 }, { event: 'Filip Petrusev', market: 'Rebonds du joueur', pick: '+ de 2,5', odds: 0 }] });
   assert.equal(t.fields.totalOdds, 1.74); assert.equal(t.fields.shownStatus, ''); assert.equal(t.selections.length, 2);
+});
+
+test('trouver le match : demande avec précision de l\'utilisateur, réponse lue', () => {
+  const tk = { sport: 'Basketball', createdAt: '2026-12-23T15:00:00Z', hint: 'Euroligue, Francisco joue au Panathinaïkos', selections: [{ event: 'BC Dubai - Panathinaikos', market: 'Points du joueur', pick: 'Sylvain Francisco + de 9,5' }] };
+  const p = findPrompt(tk, new Date('2026-12-23T15:00:00Z'));
+  assert.match(p, /BC Dubai - Panathinaikos/); assert.match(p, /Euroligue, Francisco/);
+  assert.deepEqual(findRequest(tk).tools, [{ google_search: {} }]);
+  const r = parseFind('```json\n{"found":true,"competition":"EuroLeague","home":"Dubai Basketball","away":"Panathinaikos","date":"2026-12-23T18:30","status":"scheduled","note":"Match d\'Euroligue ce soir"}\n```');
+  assert.equal(r.found, true); assert.equal(r.date, '2026-12-23T18:30'); assert.equal(r.competition, 'EuroLeague'); assert.equal(r.status, 'scheduled');
+  assert.equal(parseFind('rien').found, false);
+  assert.equal(parseFind('{"found":true,"date":"ce soir"}').date, '');
+});
+test('résultat : la précision de l\'utilisateur est transmise', () => {
+  assert.match(checkPrompt({ selections: [{ event: 'A - B', pick: 'A' }], hint: 'match retour' }), /Précision de l'utilisateur : match retour/);
 });

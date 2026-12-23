@@ -337,6 +337,11 @@ async function refreshScores({ force = false } = {}) {
     }
     if (await aiAvailable()) {
       for (const t of list) {
+        if (!t.aiFind && !liveScores.get(t.id)?.results.some((x) => x.game)) {
+          try { await aiFind(t); linked = true; } catch (e) { if (/Limite/.test(e.message)) break; }
+        }
+      }
+      for (const t of list) {
         if (liveScores.get(t.id)?.proposal?.status || !aiDue(t)) continue;
         try { await aiCheck(t); linked = true; } catch (e) { if (/Limite/.test(e.message)) break; }
       }
@@ -344,7 +349,7 @@ async function refreshScores({ force = false } = {}) {
     list.forEach(mergeAi);
     if (linked) await persist();
     // On ne redessine pas sous les doigts de l'utilisateur (formulaire ou feuille ouverte).
-    if (!draft && $('#sheet').hidden) render();
+    if (!draft && $('#sheet').hidden && !document.activeElement?.matches?.('input, textarea, select')) render();
   } finally { scoreRunning = false; }
 }
 
@@ -378,7 +383,7 @@ function liveBadge(t) {
 function scoreSection(t) {
   if (!scoreVisible(t)) return '';
   const L = liveScores.get(t.id);
-  if (!L) return `<h3>Score</h3><p class="small muted">Recherche du match…</p>`;
+  if (!L) return '<div class="sec">Le match</div><p class="small muted">Recherche du match…</p>';
   const rows = L.results.map((x, i) => `<div class="item"><div class="grow"><div>${x.game ? scoreText(x) : esc(x.sel.event || '—')}</div>
       <div class="small muted">${x.game ? `${stateText(x.game)} · ${esc(x.game.leagueName || '')}` : esc(x.why || '')}${x.game && x.game.completed ? ` · ta sélection : <b>${x.outcome ? OUT_LABEL[x.outcome] : `à vérifier (${esc(x.why || '')})`}</b>` : ''}</div></div>
       ${x.game ? `<button class="btn small ghost" data-act="score-reject" data-id="${t.id}" data-i="${i}" title="Ce n'est pas le bon match">✕</button>` : (x.sel.espnReject || []).length ? `<button class="btn small ghost" data-act="score-unreject" data-id="${t.id}" data-i="${i}">Remettre</button>` : ''}</div>`).join('');
@@ -389,13 +394,26 @@ function scoreSection(t) {
       <button class="btn primary" data-act="settle" data-id="${t.id}" data-s="${p.status}">Confirmer : ${OUT_LABEL[p.status]}</button></section>` : '';
   const found = L.results.some((x) => x.game);
   const ai = t.ai;
+  const f = t.aiFind;
+  const stLbl = { live: ' · en cours', finished: ' · terminé', postponed: ' · reporté' };
+  const hintBox = `<div class="hint-box"><label class="small">Aide l'IA <span class="muted">(facultatif)</span>
+      <textarea id="ai-hint" rows="2" placeholder="Ex. : Euroligue, match à Dubaï ce soir. Francisco joue au Panathinaïkos.">${esc(t.aiHint || '')}</textarea></label>
+      <button class="btn small" data-act="ai-find" data-id="${t.id}">🔎 ${f ? 'Relancer la recherche' : 'Chercher le match'}</button></div>`;
+  const matchBlock = !aiState ? '' : `<div class="sec">Le match</div><section class="card">
+    ${!f ? '<div class="match-ai"><div class="mi">…</div><div class="grow"><b>L\'IA va chercher le match</b><div class="small muted">Dans quelques secondes, ou touche le bouton.</div></div></div>'
+      : f.found ? `<div class="match-ai ok"><div class="mi">✓</div><div class="grow"><b>Match trouvé</b>
+          <div class="small">${esc([f.home && f.away ? `${f.home} - ${f.away}` : '', f.competition].filter(Boolean).join(' · '))}</div>
+          <div class="small muted">${f.date ? esc(fmtDateTime(f.date)) : ''}${stLbl[f.status] || ''}</div>${f.note ? `<div class="tiny faint">${esc(f.note)}</div>` : ''}</div></div>`
+      : `<div class="match-ai ko"><div class="mi">?</div><div class="grow"><b>L'IA n'est pas sûre du match</b><div class="small muted">${esc(f.note || 'Précise-lui la compétition, la date ou les équipes.')}</div></div></div>`}
+    ${f && f.found ? `<details class="more-filters"><summary>Préciser à l'IA</summary>${hintBox}</details>` : hintBox}
+  </section>`;
   const aiRows = ai ? ai.results.map((x, i) => `<div class="item"><div class="grow"><div>${esc(t.selections[i]?.event || '—')}${x.score ? ` · <b>${esc(x.score)}</b>` : ''}</div>
       <div class="small muted">${esc(t.selections[i]?.pick || '')} : <b>${x.outcome ? OUT_LABEL[x.outcome] : 'pas encore trouvé'}</b>${x.why ? ` — ${esc(x.why)}` : ''}</div></div></div>`).join('') : '';
-  const aiBlock = aiState ? `<div class="sec">Recherche par l'IA <button data-act="ai-check" data-id="${t.id}">Chercher maintenant</button></div>
+  const aiBlock = aiState ? `<div class="sec">Résultat par l'IA <button data-act="ai-check" data-id="${t.id}">Chercher maintenant</button></div>
     ${ai ? `<div class="list">${aiRows}</div><p class="tiny faint">Dernière recherche : ${fmtDateTime(new Date(ai.at).toISOString())}${ai.sources.length ? ` · sources : ${ai.sources.map((x) => `<a href="${esc(x.uri)}" target="_blank" rel="noopener">${esc(x.title)}</a>`).join(', ')}` : ''}</p>`
       : '<p class="small muted">L\'IA cherchera le résultat sur Google environ 2 h 30 après le début du match.</p>'}` : '';
-  return `<h3>Score <button class="btn small ghost" data-act="score-refresh" data-id="${t.id}">Actualiser</button></h3>${box}
-    ${found || !ai ? `<div class="list">${rows}</div><p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.</p>` : ''}
+  return `${box}${matchBlock}
+    ${found || !aiState ? `<div class="sec">Score en direct <button data-act="score-refresh" data-id="${t.id}">Actualiser</button></div><div class="list">${rows}</div><p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.</p>` : ''}
     ${aiBlock}`;
 }
 const scoreVisible = (t) => scoresOn() && !isSettled(t.status) && (t.selections || []).length > 0;
@@ -450,9 +468,19 @@ function aiDue(t, now = Date.now()) {
   if (x.proposal?.status) return false;
   return now - x.at > (x.tries < 6 ? 40 * 60e3 : 4 * 3600e3);
 }
+const aiTicket = (t) => ({
+  sport: t.sport, competition: t.competition || t.aiFind?.competition || '', bookmaker: t.bookmaker, eventDate: t.eventDate || t.aiFind?.date || '',
+  createdAt: t.createdAt, hint: t.aiHint || '', selections: t.selections.map(({ event, market, pick }) => ({ event, market, pick })),
+});
+/** Avant le match : l'IA cherche le match sur Google et dit si elle l'a trouvé. */
+async function aiFind(t) {
+  const r = await pushApi('/ai/find', { ticket: aiTicket(t) });
+  t.aiFind = { at: Date.now(), found: r.found, competition: r.competition, home: r.home, away: r.away, date: r.date, status: r.status, note: r.note, sources: r.sources || [] };
+  if (r.found && r.date && !t.eventDate) t.eventDate = r.date;       // l'heure du match sert à savoir quand chercher le résultat
+  if (r.found && r.competition && !t.competition) t.competition = r.competition;
+}
 async function aiCheck(t) {
-  const selections = t.selections.map(({ event, market, pick }) => ({ event, market, pick }));
-  const r = await pushApi('/ai/check', { ticket: { sport: t.sport, competition: t.competition, eventDate: t.eventDate, createdAt: t.createdAt, selections } });
+  const r = await pushApi('/ai/check', { ticket: aiTicket(t) });
   t.ai = { at: Date.now(), tries: (t.ai?.tries || 0) + 1, results: r.results, proposal: r.proposal, sources: r.sources || [] };
 }
 /** Ajoute la proposition de l'IA quand ESPN n'a rien trouvé. */
@@ -1798,8 +1826,17 @@ document.addEventListener('click', async (e) => {
     }
     case 'hist-tab': histFilter.tab = el.dataset.tab; render(); break;
     case 'bm-add': bmAddSheet(); break;
+    case 'ai-find': {
+      const t = tk(id); if (!t) break;
+      t.aiHint = ($('#ai-hint')?.value || '').trim().slice(0, 300);
+      toast('L\'IA cherche le match…', 2500);
+      try { await aiFind(t); await persist(); render(); toast(t.aiFind.found ? 'Match trouvé ✓' : 'Pas sûr : précise-lui un détail.', 3500); }
+      catch (e) { toast(e.message, 4000); }
+      break;
+    }
     case 'ai-check': {
       const t = tk(id); if (!t) break;
+      if ($('#ai-hint')) t.aiHint = $('#ai-hint').value.trim().slice(0, 300);
       toast('L\'IA cherche le résultat…', 2500);
       try { await aiCheck(t); liveScores.delete(t.id); await persist(); await refreshScores({ force: true }); mergeAi(t); render(); toast(t.ai.proposal.status ? 'Résultat trouvé ✓' : (t.ai.proposal.why || 'Pas encore de résultat publié.'), 3500); }
       catch (e) { toast(e.message, 4000); }

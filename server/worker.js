@@ -6,7 +6,7 @@
 // watch (tickets surveillés), sent (messages déjà envoyés), inbox (messages en attente de lecture),
 // bk:<id> (sauvegardes chiffrées sur le téléphone : illisibles ici, l'identifiant vient du code de récupération).
 import { boardsNeeded, boardUrl, parseScoreboard, computeMessages, pruneSent, newVapidKeys, sendPush } from './notify.js';
-import { READ_MODEL, CHECK_MODEL, readRequest, normalizeRead, checkRequest, responseText, sourcesOf, parseCheck, proposeFromAi, callGemini } from './ai.js';
+import { READ_MODEL, CHECK_MODEL, readRequest, normalizeRead, checkRequest, findRequest, parseFind, responseText, sourcesOf, parseCheck, proposeFromAi, callGemini } from './ai.js';
 
 // L'IA gratuite a des limites par jour : on garde de la marge (la recherche Google est limitée à 500 par jour).
 const AI_LIMITS = { read: 150, check: 300 };
@@ -164,6 +164,16 @@ export default {
           let raw = null; try { raw = JSON.parse(responseText(res)); } catch { raw = null; }
           if (!raw) return json({ error: 'Réponse de l\'IA illisible' }, 502);
           return json({ ticket: normalizeRead(raw) });
+        }
+        case 'POST /ai/find': {
+          if (!(await authorize(req, env, { claim: true }))) return json({ error: 'Ce serveur appartient déjà à un autre téléphone.' }, 403);
+          if (!env.GEMINI_API_KEY) return json({ error: 'IA non configurée sur le serveur' }, 501);
+          const { ticket } = await req.json();
+          const sels = Array.isArray(ticket?.selections) ? ticket.selections.slice(0, 20) : [];
+          if (!sels.length) return json({ error: 'Ticket sans sélection' }, 400);
+          if (!(await aiBudget(env, 'check'))) return json({ error: 'Limite de recherches par l\'IA atteinte pour aujourd\'hui' }, 429);
+          const res = await callGemini(CHECK_MODEL, findRequest({ ...ticket, selections: sels }), env.GEMINI_API_KEY, fetch, env.GEMINI_BASE || undefined); // GEMINI_BASE : tests locaux uniquement
+          return json({ ...parseFind(responseText(res)), sources: sourcesOf(res) });
         }
         case 'POST /ai/check': {
           if (!(await authorize(req, env, { claim: true }))) return json({ error: 'Ce serveur appartient déjà à un autre téléphone.' }, 403);
