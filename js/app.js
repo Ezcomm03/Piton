@@ -6,8 +6,8 @@ import {
   reverseTicketTxs, restakeTxs, fmtMoney,
 } from './engine.js';
 import { parseTicketText } from './parser.js';
-import { planOf, nextAction, projectToGoal, dashboardStats, DEFAULT_PLAN } from './plan.js';
-import { filterTickets, computeStats, summary, settledDate, ticketsCSV, transactionsCSV } from './stats.js';
+import { planOf, nextAction, projectToGoal, dashboardStats, DEFAULT_PLAN, stageBase, RELAY_FACTOR } from './plan.js';
+import { filterTickets, computeStats, summary, settledDate, ticketsCSV, transactionsCSV, ticketProfit } from './stats.js';
 import { listBookmakers, allAccounts, bmKey, adjustmentTx } from './books.js';
 import { checkTicket, splitEvent, wentLong } from './scores.js';
 import { newCode, normCode, deriveKeys, seal, open as openBackup, backupPayload } from './backup.js';
@@ -109,163 +109,210 @@ async function hydrateImages(root = document) {
   }
 }
 
-// ---------------- Rendu commun ----------------
+// ---------------- Rendu commun (nouvelle interface) ----------------
 const signalChip = (sig) => `<span class="sig sig-${sig.level}" title="${esc(sig.reason)}">${esc(sig.label)}</span>`;
 const statusChip = (s) => `<span class="st st-${s}">${esc(STATUS_LABEL[s] || s)}</span>`;
 const modeName = (b) => (b.mode === 'full' ? 'Full Auto' : 'Manuel');
 const modeChip = (b) => `<span class="chip">${modeName(b)}</span>`;
-
+const oddsTxt = (o) => (o > 1 ? String(o).replace('.', ',') : '—');
 const pct = (p) => (p * 100 < 0.01 ? 'moins de 0,01 %' : `${(p * 100).toLocaleString('fr-FR', { maximumFractionDigits: p * 100 < 1 ? 2 : 0 })} %`);
+const plural = (n, w) => `${n} ${w}${n > 1 ? 's' : ''}`;
+const signedMoney = (n, b) => `<span class="${n > 0.004 ? 'pos' : n < -0.004 ? 'neg' : ''}">${n > 0.004 ? '+' : ''}${money(n, b)}</span>`;
 
-/** Carte « Où j'en suis » : ce que dit le plan, maintenant. */
-function nowCard(b) {
-  const a = nextAction(b, S.transactions, S.tickets);
-  const st = computeBankroll(b, S.transactions, S.tickets);
-  const odds = planOf(b).targetOdds;
-  let body = ''; let btn = '';
-  switch (a.kind) {
-    case 'open':
-      body = `<div class="now-title">Palier ${a.step} en cours${a.count > 1 ? ` · ${a.count} tickets` : ''}</div>
-        <div><b>${money(a.stake, b)}</b> joués · retour possible <b>${money(a.potential, b)}</b></div>
-        ${a.count > 1 ? `<p class="small warn">Plusieurs tickets en cours dans la même montante : Piton calculera le relais quand tous seront réglés.</p>
-        <div class="list">${a.tickets.map(ticketRow).join('')}</div>` : ''}`;
-      btn = a.count > 1 ? '' : `<a class="btn small" href="#/t/${a.ticket.id}">Indiquer le résultat</a>`;
-      break;
-    case 'withdraw': {
-      const why = {
-        recover: 'Relais : ta cagnotte a doublé. Tu récupères d\'abord l\'argent sorti de ta poche.',
-        secure: 'Relais : ta cagnotte a doublé depuis le dernier relais. Tu mets la moitié du gain de côté.',
-        goal: 'Tu as de quoi finir ton objectif : retire ce qu\'il manque.',
-      }[a.reason];
-      body = `<div class="now-title">${a.lastWon ? `Palier ${a.lastWon.step} gagné ✓ · ` : ''}Relais</div>
-        <p class="small">${why}</p>
-        <div class="now-steps">
-          <div><span class="lbl">Tu as</span><b>${money(a.available, b)}</b></div>
-          <div class="arrow">→</div>
-          <div><span class="lbl">Retire</span><b class="pos">${money(a.withdraw, b)}</b></div>
-          <div class="arrow">→</div>
-          <div><span class="lbl">Palier ${a.step} : rejoue</span><b>${money(a.stake, b)}</b></div>
-        </div>`;
-      body += '<p class="small muted">À faire toi-même chez ton bookmaker, puis confirme ici.</p>';
-      btn = `<button class="btn small primary" data-act="plan-withdraw" data-id="${b.id}" data-amount="${a.withdraw}">J'ai retiré ${money(a.withdraw, b)}</button>`;
-      break;
-    }
-    case 'ready': {
-      const n = a.nextRelayAt && a.stake > 0 && odds > 1 ? Math.max(1, Math.ceil(Math.log(a.nextRelayAt / a.stake) / Math.log(odds) - 1e-9)) : 0;
-      body = `<div class="now-title">Palier ${a.step} : rejoue ${money(a.stake, b)}</div>
-        ${a.nextRelayAt ? `<div class="small">Pas de retrait pour l'instant. Prochain relais quand ta cagnotte atteint <b>${money(a.nextRelayAt, b)}</b>${n ? ` (environ ${n} palier${n > 1 ? 's' : ''} gagné${n > 1 ? 's' : ''} à cote ${String(odds).replace('.', ',')})` : ''}.</div>` : ''}
-        <div class="small muted">Joue seulement si un pari te convient. Une journée sans pari est normale.</div>`;
-      btn = `<a class="btn small" href="#/scan?b=${b.id}">Scanner le ticket</a>`;
-      break;
-    }
-    case 'free':
-      body = `<div class="now-title">Palier ${a.step} · cagnotte ${money(a.available, b)}</div>
-        <div class="small muted">Mode Manuel : tu décides de ta mise et du moment où tu retires.</div>`;
-      btn = `<a class="btn small" href="#/scan?b=${b.id}">Scanner le ticket</a><button class="btn small" data-act="withdraw" data-id="${b.id}">Retirer</button>`;
-      break;
-    case 'lost':
-      body = `<div class="now-title">Montante terminée</div><div class="small">Le dernier palier a été perdu. Ce que tu as retiré reste sécurisé (${money(st.secured, b)}). Tu peux faire une pause ou relancer une montante avec un dépôt.</div>`;
-      btn = `<button class="btn small" data-act="deposit" data-id="${b.id}">Relancer avec un dépôt</button>`;
-      break;
-    default: break;
-  }
-  let goalLine = '';
-  if (st.goal) {
-    const proj = projectToGoal(b, S.transactions, S.tickets);
-    let txt = '';
-    if (st.progress >= 1) txt = '<p class="small pos">Objectif atteint 🎉</p>';
-    else if (b.mode === 'semi') txt = '<p class="small muted">En mode Manuel, c\'est toi qui décides quand sécuriser.</p>';
-    else if (proj.reachable) {
-      txt = `<p class="small">Encore <b>${proj.paliers} paliers</b> gagnés d'affilée à cote ${String(proj.odds).replace('.', ',')} pour l'atteindre.</p>
-        <p class="small muted">Chances de tout gagner d'affilée : ${pct(proj.probability)} au mieux. Un seul palier perdu arrête la montante : c'est pour ça que Piton sécurise à chaque relais.</p>`;
-    } else if (proj.reason !== 'lost') txt = '<p class="small muted">Objectif trop loin pour être estimé (plus de 80 paliers).</p>';
-    goalLine = `<div class="goal-line">
-      <div class="row between small"><span>Objectif ${money(st.goal, b)}</span><span><b>${money(st.progressValue, b)}</b> sécurisé</span></div>${progressBar(st.progress)}${txt}</div>`;
-  }
-  return `<section class="card now"><div class="lbl">Où j'en suis · ${esc(modeName(b))}${b.mode === 'full' ? ' · Piton calcule, c\'est toi qui joues et retires' : ''}</div>
-    ${body}${btn ? `<div class="row gap mt">${btn}</div>` : ''}${goalLine}</section>`;
-}
-
-/** Tableau de bord détaillé : uniquement l'argent de cette montante. */
-function dashboard(b) {
-  const d = dashboardStats(b, S.transactions, S.tickets);
-  const a = nextAction(b, S.transactions, S.tickets);
-  const proj = projectToGoal(b, S.transactions, S.tickets);
-  const cell = (label, value, cls = '') => `<div><span class="lbl">${label}</span><b class="${cls}">${value}</b></div>`;
-  const stLabel = { won: '✓', lost: '✗', void: '↺', cashout: '€' };
-  const past = d.history.slice(-8).map((r) => `<tr class="r-${r.status}"><td>${r.palier}</td><td>${money(r.stake, b)}</td><td>${r.odds || '—'}</td><td>${stLabel[r.status] || ''} ${money(r.ret, b)}</td><td class="pos">${r.withdrawn ? money(r.withdrawn, b) : '—'}</td></tr>`).join('');
-  const future = proj.rows.slice(0, 5).map((r) => `<tr class="r-plan${r.relay ? ' relay' : ''}"><td>${r.palier}</td><td>${money(r.stake, b)}</td><td>${r.odds}</td><td>${money(r.ret, b)}</td><td>${r.relay ? money(r.withdraw, b) : '—'}</td></tr>`).join('');
-  return `<h3>Tableau de bord</h3>
-    <section class="card dash">
-      <div class="dash-title">Ma montante</div>
-      <div class="grid3">
-        ${cell('Palier actuel', d.step)}
-        ${cell('Plus haut palier gagné', d.bestPalier || '—')}
-        ${cell('Paris joués', d.bets)}
-        ${cell('Gagnés', d.won, 'pos')}
-        ${cell('Perdus', d.lost, d.lost ? 'neg' : '')}
-        ${cell('En cours', d.open + d.review)}
-        ${cell('Réussite', d.winRate === null ? '—' : `${Math.round(d.winRate * 100)} %`)}
-        ${cell('Cote moyenne', d.avgOdds ? String(d.avgOdds).replace('.', ',') : '—')}
-        ${cell('Montantes lancées', d.runs)}
-      </div>
-      <div class="dash-title">Argent</div>
-      <div class="grid2">
-        ${cell('Sorti de ma poche', money(d.netInvested, b))}
-        ${cell('Sécurisé (retiré)', money(d.secured, b), 'pos')}
-        ${cell('Total misé', money(d.totalStaked, b))}
-        ${cell('Total gagné (retours)', money(d.totalReturned, b))}
-        ${cell('En cours (engagé)', money(d.exposed, b))}
-        ${cell('Disponible à jouer', money(d.available, b))}
-      </div>
-      <div class="net ${d.netProfit >= 0 ? 'pos' : 'neg'}"><span>Bilan réel</span><b>${d.netProfit >= 0 ? '+' : ''}${money(d.netProfit, b)}</b></div>
-      <p class="small muted">Bilan réel = disponible + engagé + sécurisé − sorti de ta poche. Les retours potentiels ne sont jamais comptés.</p>
-    </section>
-    ${past || future ? `<h3>Paliers</h3><div class="card table-wrap"><table class="paliers">
-      <thead><tr><th>Palier</th><th>Mise</th><th>Cote</th><th>Retour</th><th>Retiré</th></tr></thead>
-      <tbody>${past}${future ? `<tr class="sep"><td colspan="5">Prévu si tout est gagné (cote ${String(proj.odds).replace('.', ',')})</td></tr>${future}` : ''}</tbody></table></div>` : ''}`;
+let ringSeq = 0;
+/** Anneau de progression (dégradé violet → pistache). */
+function ring(p, { size = 60, stroke = 6, label = '', sub = '' } = {}) {
+  const r = (size - stroke) / 2; const c = 2 * Math.PI * r; const v = Math.max(0, Math.min(1, Number(p) || 0));
+  const m = size / 2; const gid = `rg${++ringSeq}`;
+  return `<svg class="ring" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">
+    <defs><linearGradient id="${gid}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#a78bfa"/><stop offset="1" stop-color="#b8e86a"/></linearGradient></defs>
+    <circle class="track" cx="${m}" cy="${m}" r="${r}" fill="none" stroke-width="${stroke}"/>
+    ${v > 0 ? `<circle class="val" cx="${m}" cy="${m}" r="${r}" fill="none" stroke="url(#${gid})" stroke-width="${stroke}" stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${(c * (1 - v)).toFixed(2)}" transform="rotate(-90 ${m} ${m})"/>` : ''}
+    ${label ? `<text x="50%" y="${sub ? '45%' : '52%'}" text-anchor="middle" dominant-baseline="middle"${size >= 90 ? ' style="font-size:26px"' : ''}>${label}</text>` : ''}
+    ${sub ? `<text class="s" x="50%" y="${size >= 90 ? '68%' : '70%'}" text-anchor="middle" dominant-baseline="middle"${size >= 90 ? ' style="font-size:10px"' : ''}>${sub}</text>` : ''}</svg>`;
 }
 
 function progressBar(p) {
-  return `<div class="bar"><div style="width:${Math.round(p * 100)}%"></div></div>`;
+  return `<div class="bar"><div style="width:${Math.max(0, Math.min(100, Math.round(p * 100)))}%"></div></div>`;
+}
+
+/** Avancée vers le prochain relais (Full Auto) ou vers l'objectif (Manuel). */
+function relayProgress(b, a = nextAction(b, S.transactions, S.tickets)) {
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  if (b.mode === 'semi') return st.progress || 0;
+  if (a.kind === 'withdraw') return 1;
+  if (a.kind === 'lost') return 0;
+  if (a.kind === 'ready' && a.nextRelayAt) return a.available / a.nextRelayAt;
+  const base = stageBase(b, S.transactions, S.tickets);
+  return base > 0 ? (st.available + st.exposed) / (RELAY_FACTOR * base) : 0;
+}
+/** Cagnotte de la montante : disponible + en jeu. */
+const pot = (st) => round2(st.available + st.exposed);
+
+const SPORT_ICO = { Football: '⚽', Basketball: '🏀', Hockey: '🏒', Tennis: '🎾', Rugby: '🏉', 'Football US': '🏈', Baseball: '⚾', 'MMA / Boxe': '🥊' };
+function ticketIco(t) {
+  const sym = { won: '✓', lost: '✕', void: '↺', cashout: '€', review: '!' };
+  const cls = ['won', 'lost', 'review', 'pending'].includes(t.status) ? t.status : '';
+  return `<div class="ico ${cls}">${t.status === 'pending' ? (SPORT_ICO[t.sport] || '🎟️') : (sym[t.status] || '•')}</div>`;
 }
 
 function ticketTitle(t) {
   const sels = t.selections || [];
   if (!sels.length) return t.bookmaker ? `Ticket ${t.bookmaker}` : 'Ticket';
-  if (sels.length === 1) return sels[0].event || 'Ticket';
+  if (sels.length === 1) return sels[0].event || sels[0].pick || 'Ticket';
   return `Combiné · ${sels.length} sélections`;
 }
 
-function ticketRow(t) {
+function ticketRow(t, opts) {
+  const showMontante = !(opts && opts.showMontante === false);
   const b = bk(t.bankrollId);
-  return `<a class="item" href="#/t/${t.id}">
-    <div class="grow"><div class="item-title">${esc(ticketTitle(t))}</div>
-    <div class="muted small">${esc(b ? b.name : 'Hors montante')} · ${esc(t.bookmaker || '—')} · ${isSettled(t.status) && t.settledAt ? `réglé ${fmtDate(t.settledAt)}` : fmtDate(t.eventDate || t.createdAt)}</div>
-    ${liveBadge(t)}</div>
-    <div class="right"><div>${money(t.stake, b)} <span class="muted small">@ ${totalOdds(t) || '—'}</span></div>${statusChip(t.status)}</div></a>`;
+  const settled = isSettled(t.status);
+  const odds = oddsTxt(totalOdds(t));
+  const when = settled && t.settledAt ? fmtDate(t.settledAt) : fmtDate(t.eventDate || t.createdAt);
+  const sub = [showMontante ? (b ? b.name : 'Hors montante') : '', t.bookmaker, when].filter(Boolean).map(esc).join(' · ');
+  const p = ticketProfit(t);
+  const right = settled
+    ? `<div class="amt">${t.status === 'void' ? '<span class="muted">Remboursé</span>' : signedMoney(p, b)}</div><div class="tiny muted">${money(t.stake, b)} @ ${odds}</div>`
+    : `<div class="amt">${money(t.stake, b)}</div><div class="tiny muted">@ ${odds} → ${money(potentialReturn(t), b)}</div>`;
+  return `<a class="item" href="#/t/${t.id}">${ticketIco(t)}
+    <div class="grow"><div class="item-title">${esc(ticketTitle(t))}</div><div class="muted small">${sub}</div>${liveBadge(t)}${t.status === 'review' ? statusChip('review') : ''}</div>
+    <div class="right">${right}</div></a>`;
 }
+const ticketRowNoMontante = (t) => ticketRow(t, { showMontante: false });
 
+/** Ce qui demande une action, du plus important au moins important. */
 function alertsFor() {
   const out = [];
   const now = Date.now();
-  for (const t of S.tickets) {
-    if (t.status === TICKET_STATUS.REVIEW) out.push({ level: 'blue', html: `<a href="#/t/${t.id}">Résultat à vérifier — ${esc(ticketTitle(t))}</a>` });
-    else if (t.status === TICKET_STATUS.PENDING && t.eventDate && !liveScores.get(t.id)?.results.some((x) => x.game)) {
-      const ev = new Date(t.eventDate).getTime();
-      if (ev && now - ev > 3 * 3600e3) out.push({ level: 'blue', html: `<a href="#/t/${t.id}">Événement probablement terminé — indique le résultat affiché par ${esc(t.bookmaker || 'le bookmaker')} : ${esc(ticketTitle(t))}</a>` });
-    }
+  for (const b of activeBankrolls()) {
+    const a = nextAction(b, S.transactions, S.tickets);
+    if (a.kind === 'withdraw') out.push({ level: '', icon: '€', href: `#/b/${b.id}`, t: `Retire ${money(a.withdraw, b)}`, d: `${esc(b.name)} · relais avant le palier ${a.step}` });
   }
   for (const t of S.tickets) {
     const p = liveScores.get(t.id)?.proposal;
-    if (p?.status && t.status === TICKET_STATUS.PENDING) out.push({ level: p.status === 'won' ? 'green' : 'blue', html: `<a href="#/t/${t.id}">Résultat trouvé — ${esc(ticketTitle(t))} : ${OUT_LABEL[p.status]} ? Touche pour confirmer</a>` });
+    if (p?.status && t.status === TICKET_STATUS.PENDING) out.push({ level: p.status === 'won' ? '' : 'v', icon: p.status === 'won' ? '✓' : '?', href: `#/t/${t.id}`, t: `Résultat trouvé : ${OUT_LABEL[p.status]} ?`, d: `${esc(ticketTitle(t))} · touche pour confirmer` });
+  }
+  for (const t of S.tickets) {
+    if (t.status === TICKET_STATUS.REVIEW) out.push({ level: 'o', icon: '!', href: `#/t/${t.id}`, t: 'Résultat à vérifier', d: esc(ticketTitle(t)) });
+    else if (t.status === TICKET_STATUS.PENDING && t.eventDate && !liveScores.get(t.id)?.results.some((x) => x.game)) {
+      const ev = new Date(t.eventDate).getTime();
+      if (ev && now - ev > 3 * 3600e3) out.push({ level: 'v', icon: '⏱', href: `#/t/${t.id}`, t: 'Match sans doute terminé', d: `${esc(ticketTitle(t))} · indique le résultat de ${esc(t.bookmaker || 'ton bookmaker')}` });
+    }
   }
   for (const b of activeBankrolls()) {
-    const a = nextAction(b, S.transactions, S.tickets);
-    if (a.kind === 'withdraw') out.push({ level: 'green', html: `<a href="#/b/${b.id}">${esc(b.name)} — relais : retire ${money(a.withdraw, b)} avant le palier ${a.step}</a>` });
-    if (b.dueDate && new Date(b.dueDate) < new Date() ) out.push({ level: 'muted', html: `${esc(b.name)} — échéance dépassée (${fmtDate(b.dueDate)}).` });
+    if (b.dueDate && new Date(b.dueDate) < new Date()) out.push({ level: 'm', icon: '⌛', href: `#/b/${b.id}`, t: `${esc(b.name)} : échéance dépassée`, d: fmtDate(b.dueDate) });
   }
   return out;
+}
+const todoCard = (a) => `<a class="todo ${a.level}" href="${a.href}"><div class="ico">${a.icon}</div><div class="grow"><div class="t">${a.t}</div><div class="d">${a.d}</div></div><span class="go">›</span></a>`;
+
+/** Carte « prochaine étape » d'une montante : une seule chose à faire, bien visible. */
+function nextCard(b) {
+  const a = nextAction(b, S.transactions, S.tickets);
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  const odds = planOf(b).targetOdds;
+  const card = (kicker, title, why, extra = '', btn = '', note = '') => `<section class="card next-card">
+    <div class="kicker">${kicker}</div><div class="title">${title}</div>${why ? `<div class="why">${why}</div>` : ''}${extra}${btn}${note ? `<div class="note">${note}</div>` : ''}</section>`;
+  switch (a.kind) {
+    case 'open':
+      return card(`Palier ${a.step} · en cours`, `${money(a.stake, b)} en jeu`,
+        `Si c'est gagné : <b class="pos">${money(a.potential, b)}</b>${a.count > 1 ? ` · ${a.count} tickets` : ''}`,
+        a.count > 1 ? `<p class="small warn">Plusieurs tickets dans la même montante : Piton calculera la suite quand tous seront réglés.</p><div class="list">${a.tickets.map(ticketRowNoMontante).join('')}</div>` : '',
+        a.count > 1 ? '' : `<a class="btn violet" href="#/t/${a.ticket.id}">Indiquer le résultat</a>`);
+    case 'withdraw': {
+      const why = { recover: 'Ta cagnotte a doublé : tu récupères l\'argent sorti de ta poche.', secure: 'Ta cagnotte a doublé depuis le dernier relais : la moitié du gain passe à l\'abri.', goal: 'Tu as de quoi finir ton objectif : retire ce qu\'il manque.' }[a.reason] || '';
+      return card(`${a.lastWon ? `Palier ${a.lastWon.step} gagné ✓ · ` : ''}Relais`, `Retire ${money(a.withdraw, b)}`, why,
+        `<div class="flow"><div><span class="lbl">Tu as</span><b>${money(a.available, b)}</b></div><span class="arr">→</span>
+          <div class="out"><span class="lbl">Tu retires</span><b>${money(a.withdraw, b)}</b></div><span class="arr">→</span>
+          <div><span class="lbl">Palier ${a.step}</span><b>${money(a.stake, b)}</b></div></div>`,
+        `<button class="btn primary" data-act="plan-withdraw" data-id="${b.id}" data-amount="${a.withdraw}">J'ai retiré ${money(a.withdraw, b)}</button>`,
+        'Le retrait se fait chez ton bookmaker : Piton ne touche jamais à ton argent.');
+    }
+    case 'ready': {
+      const n = a.nextRelayAt && a.stake > 0 && odds > 1 ? Math.max(1, Math.ceil(Math.log(a.nextRelayAt / a.stake) / Math.log(odds) - 1e-9)) : 0;
+      return card(`Palier ${a.step}`, `Rejoue ${money(a.stake, b)}`,
+        a.nextRelayAt ? `Prochain retrait quand ta cagnotte atteint <b>${money(a.nextRelayAt, b)}</b>${n ? ` · environ ${plural(n, 'palier')} à cote ${oddsTxt(odds)}` : ''}.` : '',
+        '', `<a class="btn primary" href="#/scan?b=${b.id}">Ajouter mon ticket</a>`,
+        'Joue seulement si un pari te plaît. Une journée sans pari, c\'est normal.');
+    }
+    case 'free':
+      return card(`Palier ${a.step} · Manuel`, `Cagnotte ${money(a.available, b)}`, 'Tu choisis ta mise et quand retirer.', '',
+        `<div class="row gap mt"><a class="btn primary grow" href="#/scan?b=${b.id}">Ajouter mon ticket</a><button class="btn grow" data-act="withdraw" data-id="${b.id}">Retirer</button></div>`);
+    case 'lost':
+      return card('Montante terminée', 'Le dernier palier est perdu', `Ce que tu as retiré reste à l'abri : <b class="pos">${money(st.secured, b)}</b>. Fais une pause ou relance avec un dépôt.`, '',
+        `<button class="btn" data-act="deposit" data-id="${b.id}">Relancer avec un dépôt</button>`);
+    default: return '';
+  }
+}
+
+/** L'échelle : on monte, du premier palier (en bas) vers l'objectif (en haut). */
+function ladder(b) {
+  const d = dashboardStats(b, S.transactions, S.tickets);
+  const a = nextAction(b, S.transactions, S.tickets);
+  const proj = projectToGoal(b, S.transactions, S.tickets);
+  const items = [];
+  const past = d.history;
+  const shown = past.slice(-4);
+  const stLbl = { won: 'Gagné', lost: 'Perdu', void: 'Remboursé', cashout: 'Cash-out', pending: 'En cours', review: 'À vérifier' };
+  for (const r of shown) {
+    const cls = r.status === 'won' || r.status === 'cashout' ? 'won' : r.status === 'lost' ? 'lost' : '';
+    if (r.status === 'pending' || r.status === 'review') continue;
+    items.push(`<li class="${cls}"><div class="dot">${cls === 'won' ? '✓' : cls === 'lost' ? '✕' : r.palier}</div>
+      <div class="info"><div class="l1">${money(r.stake, b)} → ${money(r.ret, b)}</div><div class="l2">Palier ${r.palier} · cote ${oddsTxt(r.odds)} · ${stLbl[r.status] || ''}</div></div>
+      ${r.withdrawn ? `<span class="tag">Retiré ${money(r.withdrawn, b)}</span>` : ''}</li>`);
+  }
+  if (a.kind !== 'lost') {
+    const l1 = { open: `${money(a.stake, b)} en jeu`, withdraw: `Rejoue ${money(a.stake, b)}`, ready: `Rejoue ${money(a.stake, b)}`, free: `Cagnotte ${money(a.available, b)}` }[a.kind] || '';
+    const tag = { open: 'En cours', withdraw: 'Après le retrait', ready: 'À jouer', free: 'À jouer' }[a.kind];
+    items.push(`<li class="now"><div class="dot">${a.step}</div><div class="info"><div class="l1">${l1}</div><div class="l2">Palier ${a.step} · maintenant</div></div><span class="tag v">${tag}</span></li>`);
+  }
+  const future = proj.rows.slice(1, 5);
+  for (const r of future) {
+    items.push(`<li class="plan"><div class="dot">${r.palier}</div><div class="info"><div class="l1">${money(r.stake, b)} → ${money(r.ret, b)}</div><div class="l2">Palier ${r.palier} · si gagné</div></div>
+      ${r.relay ? `<span class="tag">Retrait ${money(r.withdraw, b)}</span>` : ''}</li>`);
+  }
+  const top = [];
+  if (proj.rows.length > 5) top.push(`<li class="more">… encore ${plural(proj.rows.length - 5, 'palier')} jusqu'à l'objectif</li>`);
+  if (b.goal) top.push(`<li class="plan goal"><div class="dot">🏁</div><div class="info"><div class="l1">Objectif ${money(b.goal, b)}</div><div class="l2">${proj.reachable ? `${plural(proj.paliers, 'palier')} gagnés d'affilée à cote ${oddsTxt(proj.odds)}` : 'Ce que tu veux mettre à l\'abri'}</div></div></li>`);
+  const bottom = past.length > shown.length ? `<div class="more">${plural(past.length - shown.length, 'palier')} plus tôt</div>` : '';
+  if (!items.length) return '';
+  return `<ol class="ladder">${top.reverse().join('')}${items.reverse().join('')}</ol>${bottom}`;
+}
+
+/** Objectif : où j'en suis, en une barre et une phrase. */
+function goalBlock(b) {
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  if (!st.goal) return '';
+  const proj = projectToGoal(b, S.transactions, S.tickets);
+  let hint = '';
+  if (st.progress >= 1) hint = '<span class="pos">Objectif atteint 🎉</span>';
+  else if (b.mode === 'semi') hint = 'En Manuel, c\'est toi qui décides quand mettre à l\'abri.';
+  else if (proj.reachable) hint = `Encore <b>${plural(proj.paliers, 'palier')}</b> gagnés d'affilée à cote ${oddsTxt(proj.odds)} (chance : ${pct(proj.probability)}). Un palier perdu arrête tout : d'où les retraits à chaque relais.`;
+  else if (proj.reason !== 'lost') hint = 'Objectif trop loin pour être estimé (plus de 80 paliers).';
+  return `<section class="card goal"><div class="line"><span class="muted">Objectif</span><span><b class="pos">${money(st.progressValue, b)}</b> <span class="muted">/ ${money(st.goal, b)} à l'abri</span></span></div>
+    ${progressBar(st.progress)}<div class="hint">${hint}</div></section>`;
+}
+
+/** Tous les chiffres d'une montante, repliés par défaut. */
+function montanteNumbers(b) {
+  const d = dashboardStats(b, S.transactions, S.tickets);
+  const cell = (label, value, cls = '') => `<div><span class="lbl">${label}</span><b class="${cls}">${value}</b></div>`;
+  return `<details class="fold"><summary>Tous les chiffres <small>· ${plural(d.bets, 'pari')}</small></summary><div class="fold-body">
+      <div class="dash-title">Paris</div>
+      <div class="kv three">
+        ${cell('Palier actuel', d.step)}${cell('Meilleur palier', d.bestPalier || '—')}${cell('Paris joués', d.bets)}
+        ${cell('Gagnés', d.won, 'pos')}${cell('Perdus', d.lost, d.lost ? 'neg' : '')}${cell('En cours', d.open + d.review)}
+        ${cell('Réussite', d.winRate === null ? '—' : `${Math.round(d.winRate * 100)} %`)}${cell('Cote moyenne', d.avgOdds ? oddsTxt(d.avgOdds) : '—')}${cell('Montantes lancées', d.runs)}
+      </div>
+      <div class="dash-title" style="margin-top:20px">Argent</div>
+      <div class="kv">
+        ${cell('Sorti de ta poche', money(d.netInvested, b))}${cell('À l\'abri (retiré)', money(d.secured, b), 'pos')}
+        ${cell('Total misé', money(d.totalStaked, b))}${cell('Total gagné', money(d.totalReturned, b))}
+        ${cell('En jeu', money(d.exposed, b))}${cell('Disponible', money(d.available, b))}
+      </div>
+      ${chartSVG(b)}
+      <p class="tiny faint">Bilan réel = disponible + en jeu + à l'abri − sorti de ta poche. Les gains possibles des paris en cours ne sont jamais comptés.</p>
+    </div></details>`;
 }
 
 // ---------------- Scores en direct (ESPN) ----------------
@@ -552,68 +599,70 @@ const serverSettings = () => `<section class="card"><h3>Ton serveur Piton</h3>
 // ---------------- Écrans ----------------
 const views = {};
 
-/** Une ligne « prochaine étape » pour les cartes de l'accueil. */
-function nextLine(b) {
-  const a = nextAction(b, S.transactions, S.tickets);
-  const txt = {
-    open: () => `Palier ${a.step} en cours : ${money(a.stake, b)} joués`,
-    withdraw: () => `Relais : retire <b class="pos">${money(a.withdraw, b)}</b> → palier ${a.step} : rejoue ${money(a.stake, b)}`,
-    ready: () => `Palier ${a.step} : rejoue ${money(a.stake, b)}${a.nextRelayAt ? ` · relais à ${money(a.nextRelayAt, b)}` : ''}`,
-    free: () => `Palier ${a.step} · cagnotte ${money(a.available, b)}`,
+/** Une ligne « prochaine étape » pour les cartes de montante. */
+function nextLine(b, a = nextAction(b, S.transactions, S.tickets)) {
+  return {
+    open: () => `Palier ${a.step} en cours · <b>${money(a.stake, b)}</b> en jeu`,
+    withdraw: () => `<span class="pos">Retire ${money(a.withdraw, b)}</span> puis rejoue <b>${money(a.stake, b)}</b>`,
+    ready: () => `Rejoue <b>${money(a.stake, b)}</b>${a.nextRelayAt ? ` · retrait à ${money(a.nextRelayAt, b)}` : ''}`,
+    free: () => `Manuel · tu décides`,
     lost: () => 'Montante terminée',
   }[a.kind]();
-  return `<div class="next-line">${txt}</div>`;
 }
+
+function montanteCard(b) {
+  const a = nextAction(b, S.transactions, S.tickets);
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  return `<a class="mcard ${a.kind === 'withdraw' ? 'action' : ''} ${b.status !== 'active' ? 'off' : ''}" href="#/b/${b.id}">
+    ${ring(relayProgress(b, a), { size: 58, stroke: 6, label: a.kind === 'lost' ? '✕' : String(st.step), sub: 'PALIER' })}
+    <div class="grow"><div class="name">${esc(b.name)}</div><div class="next">${nextLine(b, a)}</div></div>
+    <div class="amt"><b>${money(pot(st), b)}</b><span>cagnotte</span></div></a>`;
+}
+
+const settingsBtn = '<a class="icon-btn push" href="#/settings" aria-label="Réglages"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></a>';
 
 views.home = () => {
   const act = activeBankrolls();
-  let secured = 0; let exposed = 0;
-  const cards = act.map((b) => {
-    const st = computeBankroll(b, S.transactions, S.tickets);
-    secured += st.secured; exposed += st.exposed;
-    return `<a class="card bcard" href="#/b/${b.id}">
-      <div class="row between"><strong>${esc(b.name)}</strong>${modeChip(b)}</div>
-      ${nextLine(b)}
-      <div class="kpis">
-        <div><span class="lbl">Disponible</span><b>${money(st.available, b)}</b></div>
-        <div><span class="lbl">Engagé</span><b>${money(st.exposed, b)}</b></div>
-        <div><span class="lbl">Sécurisé</span><b class="pos">${money(st.secured, b)}</b></div>
-      </div>
-      ${st.goal ? `<div class="row between small muted"><span>Palier ${st.step}</span><span>${money(st.progressValue, b)} / ${money(st.goal, b)}</span></div>${progressBar(st.progress)}` : `<div class="small muted">Palier ${st.step}</div>`}
-    </a>`;
-  }).join('');
+  let secured = 0; let exposed = 0; let net = 0;
+  for (const b of act) {
+    const d = dashboardStats(b, S.transactions, S.tickets);
+    secured += d.secured; exposed += d.exposed; net += d.netProfit;
+  }
   const open = S.tickets.filter((t) => !isSettled(t.status)).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-  const alerts = alertsFor();
-  return `
-    <header class="top"><h1 class="brand"><img src="icons/logo-mark-128.png?v=4" alt="" width="40" height="40"><img class="wordmark" src="icons/wordmark.png?v=1" alt="Piton" width="102" height="26"></h1><a class="icon-btn push" href="#/settings" aria-label="Réglages">⚙︎</a></header>
-    ${S.bankrolls.length ? `<section class="hero card">
-      <div><span class="lbl">Gains sécurisés (retirés)</span><div class="big pos">${fmtMoney(secured, S.settings.currency)}</div></div>
-      <div class="right"><span class="lbl">Engagé</span><div>${fmtMoney(exposed, S.settings.currency)}</div></div>
-    </section>${listBookmakers(S).length ? `<a class="card row between bm-link" href="#/books"><span>Chez tes bookmakers</span><b>${fmtMoney(allAccounts(S).total.balance, S.settings.currency)} ›</b></a>` : ''}<p class="small muted">Seuls les paris rattachés à une montante sont comptés ici. Tes autres paris restent à part (« Hors montante »).</p>` : `<section class="card empty">
-      <h2>Bienvenue</h2><p>Crée ta première bankroll pour commencer le suivi.</p>
-      <button class="btn primary" data-act="new-bankroll">Créer une bankroll</button>
-      <button class="btn ghost" data-act="backup-restore">J'ai un code de récupération</button></section>`}
-    ${alerts.length ? `<h3>Alertes</h3><div class="list">${alerts.map((a) => `<div class="alert a-${a.level}">${a.html}</div>`).join('')}</div>` : ''}
-    ${act.length ? `<h3>Bankrolls actives</h3>${cards}` : ''}
-    ${open.length ? `<h3>Tickets en cours</h3><div class="list">${open.map(ticketRow).join('')}</div>` : ''}
-  `;
+  const todos = alertsFor();
+  const c = S.settings.currency;
+  const bank = listBookmakers(S).length ? allAccounts(S).total.balance : null;
+  const head = `<header class="top"><h1 class="brand"><img src="icons/logo-mark-128.png?v=4" alt="" width="40" height="40"><img class="wordmark" src="icons/wordmark.png?v=1" alt="Piton" width="102" height="26"></h1>${settingsBtn}</header>`;
+  if (!S.bankrolls.length) {
+    return `${head}<section class="card hero"><div class="eyebrow">Bienvenue</div><div class="big" style="margin:6px 0">Lance ta première montante</div>
+      <p style="position:relative;z-index:1;color:rgba(243,239,254,.8)">Piton calcule tes paliers et te dit quand mettre de l'argent à l'abri. C'est toi qui joues et qui retires.</p>
+      <div class="row gap mt" style="position:relative;z-index:1"><button class="btn primary grow" data-act="new-bankroll">Créer une montante</button></div></section>
+      <button class="btn ghost block" data-act="backup-restore">J'ai un code de récupération</button>`;
+  }
+  return `${head}
+    <section class="card hero">
+      <div class="eyebrow">Bilan de tes montantes</div>
+      <div class="huge">${signedMoney(net, null).replace('class="pos"', 'style="color:var(--pista)"')}</div>
+      <div class="hero-stats">
+        <div><span class="lbl">À l'abri</span><b>${fmtMoney(secured, c)}</b></div>
+        <div><span class="lbl">En jeu</span><b>${fmtMoney(exposed, c)}</b></div>
+        ${bank != null ? `<a href="#/books" style="flex:1;display:block;background:rgba(12,9,22,.32);border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:10px 12px"><span class="lbl">Bankroll ›</span><b>${fmtMoney(bank, c)}</b></a>` : ''}
+      </div>
+    </section>
+    ${todos.length ? `<div class="sec">À faire <span class="count">${todos.length}</span></div>${todos.map(todoCard).join('')}` : ''}
+    ${act.length ? `<div class="sec">Mes montantes <a href="#/bankrolls">Tout voir</a></div>${act.map(montanteCard).join('')}` : `<div class="sec">Mes montantes</div><button class="btn block" data-act="new-bankroll">＋ Nouvelle montante</button>`}
+    ${open.length ? `<div class="sec">Paris en cours <span class="count">${open.length}</span></div><div class="list">${open.map(ticketRow).join('')}</div>` : ''}`;
 };
 
 views.bankrolls = () => {
   const groups = ['active', 'paused', 'done', 'archived'];
-  const label = { active: 'Actives', paused: 'En pause', done: 'Terminées', archived: 'Archivées' };
-  return `<header class="top"><h1>Bankrolls</h1><button class="btn small primary push" data-act="new-bankroll">＋ Nouvelle</button></header>${bmTabs()}
+  const label = { active: 'En cours', paused: 'En pause', done: 'Terminées', archived: 'Archivées' };
+  return `<header class="top"><h1>Montantes</h1><button class="btn small primary push" data-act="new-bankroll">＋ Nouvelle</button></header>
     ${groups.map((g) => {
       const list = S.bankrolls.filter((b) => b.status === g);
-      if (!list.length) return '';
-      return `<h3>${label[g]}</h3><div class="list">${list.map((b) => {
-        const st = computeBankroll(b, S.transactions, S.tickets);
-        return `<a class="item" href="#/b/${b.id}"><div class="grow"><div class="item-title">${esc(b.name)}</div>
-          <div class="muted small">${modeName(b)} · objectif ${money(b.goal, b)}</div>
-          ${st.goal ? progressBar(st.progress) : ''}</div>
-          <div class="right"><div>${money(st.bookmakerBalance, b)}</div><div class="small pos">${money(st.secured, b)} sécurisé</div></div></a>`;
-      }).join('')}</div>`;
-    }).join('') || '<p class="muted">Aucune bankroll pour l\'instant.</p>'}`;
+      return list.length ? `<div class="sec">${label[g]} <span class="count">${list.length}</span></div>${list.map(montanteCard).join('')}` : '';
+    }).join('') || '<section class="card empty"><p class="muted">Aucune montante pour l\'instant.</p><button class="btn primary" data-act="new-bankroll">Créer une montante</button></section>'}
+    <p class="tiny faint center mt">Seuls les paris rattachés à une montante y sont comptés. Tes autres paris restent « hors montante ».</p>`;
 };
 
 function chartSVG(b) {
@@ -640,36 +689,51 @@ function chartSVG(b) {
   const x = (i) => pad + (i * (W - 2 * pad)) / (pts.length - 1);
   const y = (v) => H - pad - (v / max) * (H - 2 * pad);
   const line = (k) => pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p[k]).toFixed(1)}`).join(' ');
-  return `<div class="card"><div class="row between small"><span><i class="dot d1"></i>Solde bookmaker</span><span><i class="dot d2"></i>Sécurisé</span></div>
+  const area = `${line('value')} L${x(pts.length - 1).toFixed(1)},${H} L${x(0).toFixed(1)},${H} Z`;
+  return `<div class="dash-title" style="margin-top:20px">Évolution</div>
+    <div class="row gap small"><span><i class="dot d1"></i>Cagnotte</span><span><i class="dot d2"></i>À l'abri</span><span class="push muted">max ${money(max, b)}</span></div>
     <svg viewBox="0 0 ${W} ${H}" class="chart" preserveAspectRatio="none">
-      <path d="${line('value')}" class="l1"/><path d="${line('secured')}" class="l2"/></svg>
-    <div class="row between small muted"><span>${fmtDate(txs[0].date)}</span><span>max ${money(max, b)}</span></div></div>`;
+      <defs><linearGradient id="ga" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b5cf6" stop-opacity=".45"/><stop offset="1" stop-color="#8b5cf6" stop-opacity="0"/></linearGradient></defs>
+      <path d="${area}" class="area" fill="url(#ga)"/><path d="${line('value')}" class="l1"/><path d="${line('secured')}" class="l2"/></svg>`;
 }
 
 views.bankroll = (id) => {
   const b = bk(id);
-  if (!b) return '<p>Bankroll introuvable.</p>';
-  const st = computeBankroll(b, S.transactions, S.tickets);
-  const tickets = S.tickets.filter((t) => t.bankrollId === id).sort((a, c) => (c.createdAt || '').localeCompare(a.createdAt || ''));
-  const sug = withdrawalSuggestion(b, st);
-  const txs = S.transactions.filter((t) => t.bankrollId === id).sort((a, c) => c.date.localeCompare(a.date));
-  const txLabel = { deposit: 'Dépôt', stake: 'Mise engagée', settlement: 'Règlement', withdrawal: 'Retrait', transfer_in: 'Transfert reçu', transfer_out: 'Transfert envoyé', correction: 'Correction' };
+  if (!b) return '<p>Montante introuvable.</p>';
+  const d = dashboardStats(b, S.transactions, S.tickets);
+  const a = nextAction(b, S.transactions, S.tickets);
+  const tickets = S.tickets.filter((t) => t.bankrollId === id).sort((x, c) => (c.createdAt || '').localeCompare(x.createdAt || ''));
+  const txs = S.transactions.filter((t) => t.bankrollId === id).sort((x, c) => c.date.localeCompare(x.date));
+  const txLabel = { deposit: 'Dépôt', stake: 'Mise', settlement: 'Gain encaissé', withdrawal: 'Retrait', transfer_in: 'Transfert reçu', transfer_out: 'Transfert envoyé', correction: 'Correction' };
   const sign = (t) => ([TX.STAKE, TX.WITHDRAWAL, TX.TRANSFER_OUT].includes(t.type) ? -t.amount : t.amount);
-  return `<header class="top"><a class="icon-btn" href="#/bankrolls">‹</a><h1 class="grow">${esc(b.name)}</h1><button class="icon-btn" data-act="edit-bankroll" data-id="${id}" aria-label="Modifier">✎</button></header>
-    <div class="row gap wrap">${modeChip(b)}<span class="chip">${esc({ active: 'Active', paused: 'En pause', done: 'Terminée', archived: 'Archivée' }[b.status])}</span><span class="chip">Palier ${st.step}</span>${(b.bookmakers || []).map((x) => `<span class="chip">${esc(x)}</span>`).join('')}</div>
-    ${nowCard(b)}
-    ${dashboard(b)}
-    <div class="actions">
-      <a class="btn primary" href="#/scan?b=${id}">Scanner un ticket</a>
-      <button class="btn" data-act="withdraw" data-id="${id}">Retrait</button>
-      <button class="btn" data-act="deposit" data-id="${id}">Dépôt</button>
-      <button class="btn" data-act="transfer" data-id="${id}">Transfert</button>
-      <button class="btn" data-act="simulate" data-id="${id}">Simuler une mise</button>
-      <button class="btn" data-act="correction" data-id="${id}">Correction</button>
+  const status = { active: '', paused: 'En pause', done: 'Terminée', archived: 'Archivée' }[b.status];
+  const subtitle = [modeName(b), ...(b.bookmakers || []), status].filter(Boolean).map(esc).join(' · ');
+  return `<header class="top"><a class="icon-btn" href="#/bankrolls">‹</a><h1 class="grow">${esc(b.name)}<span class="sub">${subtitle}</span></h1><button class="icon-btn" data-act="edit-bankroll" data-id="${id}" aria-label="Modifier">✎</button></header>
+    <section class="card hero">
+      <div class="hero-row">
+        <div class="grow"><div class="eyebrow">Cagnotte</div><div class="huge">${money(pot(d), b)}</div>
+          <div class="small" style="color:rgba(243,239,254,.75)">${a.kind === 'lost' ? 'Montante terminée' : `Palier ${d.step}${d.exposed > 0 ? ` · ${money(d.exposed, b)} en jeu` : ''}`}</div></div>
+        ${ring(relayProgress(b, a), { size: 96, stroke: 9, label: a.kind === 'lost' ? '✕' : String(d.step), sub: b.mode === 'semi' ? 'OBJECTIF' : 'RELAIS' })}
+      </div>
+      <div class="hero-stats">
+        <div><span class="lbl">De ta poche</span><b>${money(d.netInvested, b)}</b></div>
+        <div><span class="lbl">À l'abri</span><b style="color:var(--pista)">${money(d.secured, b)}</b></div>
+        <div><span class="lbl">Bilan</span><b style="color:${d.netProfit >= 0 ? 'var(--pista)' : 'var(--neg)'}">${d.netProfit >= 0 ? '+' : ''}${money(d.netProfit, b)}</b></div>
+      </div>
+    </section>
+    ${nextCard(b)}
+    <div class="quick">
+      <a class="main" href="#/scan?b=${id}"><i>＋</i>Ticket</a>
+      <button data-act="withdraw" data-id="${id}"><i>↑</i>Retrait</button>
+      <button data-act="deposit" data-id="${id}"><i>↓</i>Dépôt</button>
+      <button data-act="more-actions" data-id="${id}"><i>⋯</i>Plus</button>
     </div>
-    ${chartSVG(b)}
-    <h3>Tickets</h3><div class="list">${tickets.map(ticketRow).join('') || '<p class="muted">Aucun ticket.</p>'}</div>
-    <h3>Journal des transactions</h3><div class="list">${txs.map((t) => `<div class="item small"><div class="grow">${esc(txLabel[t.type])}${t.reversal ? ' (annulation)' : ''}${t.note ? ` — <span class="muted">${esc(t.note)}</span>` : ''}<div class="muted">${fmtDateTime(t.date)}</div></div><div class="${sign(t) >= 0 ? 'pos' : 'neg'}">${sign(t) >= 0 ? '+' : ''}${money(sign(t), b)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div>`;
+    ${goalBlock(b)}
+    ${ladder(b) ? `<div class="sec">L'échelle des paliers</div><section class="card">${ladder(b)}</section>` : ''}
+    <div class="sec">Paris <span class="count">${tickets.length}</span></div>
+    <div class="list">${tickets.map(ticketRowNoMontante).join('') || '<p class="muted">Aucun pari pour l\'instant.</p>'}</div>
+    ${montanteNumbers(b)}
+    <details class="fold"><summary>Mouvements d'argent <small>· ${txs.length}</small></summary><div class="fold-body"><div class="list">${txs.map((t) => `<div class="item small"><div class="grow">${esc(txLabel[t.type])}${t.reversal ? ' (annulation)' : ''}${t.note ? ` — <span class="muted">${esc(t.note)}</span>` : ''}<div class="muted tiny">${fmtDateTime(t.date)}</div></div><div class="amt">${signedMoney(sign(t), b)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div></div></details>`;
 };
 
 views.scan = (params) => {
@@ -685,7 +749,7 @@ views.scan = (params) => {
     <div id="scan-status" class="muted"></div>
     <details class="card"><summary>Astuce iPhone : le plus rapide</summary>
       <p>Après la capture, touche la vignette en bas à gauche → <b>Partager</b> → <b>Copier</b>, puis ouvre Piton et touche <b>Coller une capture</b>. (iOS ne permet pas encore aux applis web d'apparaître dans la feuille de partage ; sur Android, Piton y apparaît une fois installée.)</p></details>
-    ${params.get('b') ? `<p class="small muted">Bankroll présélectionnée : ${esc(bk(params.get('b'))?.name || '')}</p>` : ''}`;
+    ${params.get('b') ? `<p class="small muted">Montante choisie : ${esc(bk(params.get('b'))?.name || '')}</p>` : ''}`;
 };
 
 function fieldCls(conf, k) {
@@ -706,11 +770,11 @@ function reviewView() {
     ${(d.notes || []).map((n) => `<div class="alert a-orange">${esc(n)}</div>`).join('')}
     ${d.imageId || d.previewUrl ? `<div class="shot small"><img ${d.previewUrl ? `src="${d.previewUrl}"` : `data-img="${d.imageId}"`} alt="Capture du ticket"></div>` : ''}
     <form id="ticket-form" class="form" autocomplete="off">
-      <label>Bankroll
+      <label>Montante
         <select name="bankrollId" required>
-          ${act.length > 1 && !d.bankrollId ? '<option value="" selected disabled>— Choisir une bankroll —</option>' : ''}
+          ${act.length > 1 && !d.bankrollId ? '<option value="" selected disabled>— Choisir une montante —</option>' : ''}
           ${act.map((b) => `<option value="${b.id}" ${d.bankrollId === b.id || (act.length === 1 && !d.bankrollId) ? 'selected' : ''}>${esc(b.name)} (${money(computeBankroll(b, S.transactions, S.tickets).available, b)} dispo)</option>`).join('')}
-          <option value="none" ${d.bankrollId === 'none' ? 'selected' : ''}>Sans montante — garder dans l'historique</option>
+          <option value="none" ${d.bankrollId === 'none' ? 'selected' : ''}>Hors montante — juste garder dans l'historique</option>
         </select></label>
       <div class="grid2">
         <label class="${fieldCls(c, 'bookmaker')}">Bookmaker<input name="bookmaker" value="${esc(d.bookmaker)}" list="bk-list"></label>
@@ -759,7 +823,7 @@ function updateRisk() {
   const b = bk(v.bankrollId);
   const odds = v.totalOdds || totalOdds(v);
   const ret = v.potentialReturn || round2(v.stake * odds);
-  if (!b) { box.innerHTML = '<span class="muted small">Choisis une bankroll pour voir l\'analyse d\'exposition.</span>'; return; }
+  if (!b) { box.innerHTML = '<span class="muted small">Choisis une montante pour voir ce que ce pari change.</span>'; return; }
   const st = computeBankroll(b, S.transactions, S.tickets);
   const complete = v.stake > 0 && odds > 1;
   const sig = riskSignal(b, st, v.stake, { dataComplete: complete });
@@ -784,7 +848,7 @@ function updateRisk() {
 
 async function saveDraft(form) {
   const v = readTicketForm(form);
-  if (!v.bankrollId) { toast('Choisis une bankroll (ou « Sans montante »).'); return; }
+  if (!v.bankrollId) { toast('Choisis une montante (ou « Sans montante »).'); return; }
   if (!(v.stake > 0)) { toast('Indique la mise.'); return; }
   const bankrollId = v.bankrollId === 'none' ? null : v.bankrollId;
   const b = bk(bankrollId);
@@ -803,7 +867,7 @@ async function saveDraft(form) {
   if (draft.editId) {
     const old = tk(draft.editId);
     if (old.bankrollId !== ticket.bankrollId && S.transactions.some((t) => t.ticketId === old.id)) {
-      toast('Pour changer de bankroll, supprime puis réimporte le ticket.'); return;
+      toast('Pour changer de montante, supprime puis réimporte le ticket.'); return;
     }
     const txs = ticket.bankrollId ? restakeTxs(ticket, ticket.stake, S.transactions) : [];
     // Ticket déjà réglé (hors cash-out) : on recalcule son règlement avec les nouvelles valeurs.
@@ -860,136 +924,149 @@ async function saveDraft(form) {
 
 views.ticket = (id) => {
   const t = tk(id);
-  if (!t) return '<p>Ticket introuvable.</p>';
+  if (!t) return '<p>Pari introuvable.</p>';
   const b = bk(t.bankrollId);
   const logs = S.audit.filter((a) => a.ticketId === id).reverse();
   const st = b ? computeBankroll(b, S.transactions, S.tickets) : null;
   const sig = b && !isSettled(t.status) ? riskSignal(b, { ...st, available: st.available + t.stake, exposed: st.exposed - t.stake }, t.stake, { dataComplete: totalOdds(t) > 1 }) : null;
-  return `<header class="top"><a class="icon-btn" href="javascript:history.back()">‹</a><h1 class="grow">${esc(ticketTitle(t))}</h1><button class="icon-btn" data-act="edit-ticket" data-id="${id}" aria-label="Modifier">✎</button></header>
-    <div class="row gap wrap">${statusChip(t.status)}<span class="chip">${esc(b ? b.name : 'Hors montante')}</span>${t.bookmaker ? `<span class="chip">${esc(t.bookmaker)}</span>` : ''}${t.sport ? `<span class="chip">${esc(t.sport)}</span>` : ''}${sig ? signalChip(sig) : ''}</div>
-    <section class="card grid2">
-      <div><span class="lbl">Mise</span><b>${money(t.stake, b)}</b></div>
-      <div><span class="lbl">Cote totale</span><b>${totalOdds(t) || '—'}</b></div>
-      <div><span class="lbl">Retour potentiel</span><b>${money(potentialReturn(t), b)}</b></div>
-      <div><span class="lbl">${isSettled(t.status) ? 'Retour réel' : 'Événement'}</span><b>${isSettled(t.status) ? money(t.settledReturn, b) : esc(fmtDateTime(t.eventDate) || '—')}</b></div>
-      ${t.ref ? `<div><span class="lbl">Référence</span>${esc(t.ref)}</div>` : ''}
-      ${t.competition ? `<div><span class="lbl">Compétition</span>${esc(t.competition)}</div>` : ''}
+  const settled = isSettled(t.status);
+  const p = ticketProfit(t);
+  const resBtn = (s, l) => `<button class="btn ${t.status === s ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="${s}">${l}</button>`;
+  const info = [
+    !settled && t.eventDate ? ['Match', esc(fmtDateTime(t.eventDate))] : null,
+    t.competition ? ['Compétition', esc(t.competition)] : null,
+    t.ref ? ['Référence', esc(t.ref)] : null,
+    settled && t.settledAt ? ['Réglé le', esc(fmtDateTime(t.settledAt))] : null,
+  ].filter(Boolean);
+  return `<header class="top"><a class="icon-btn" href="javascript:history.back()">‹</a><h1 class="grow">${esc(ticketTitle(t))}<span class="sub">${esc([b ? b.name : 'Hors montante', t.bookmaker, t.sport].filter(Boolean).join(' · '))}</span></h1><button class="icon-btn" data-act="edit-ticket" data-id="${id}" aria-label="Modifier">✎</button></header>
+    <section class="card hero tk-hero">
+      <div style="position:relative;z-index:1">${statusChip(t.status)} ${sig ? signalChip(sig) : ''}</div>
+      <div class="calc" style="position:relative;z-index:1;margin-top:14px">
+        <b>${money(t.stake, b)}</b><span>×</span><b>${oddsTxt(totalOdds(t))}</b><span>=</span><b class="res">${money(potentialReturn(t), b)}</b></div>
+      <div class="small" style="position:relative;z-index:1;color:rgba(243,239,254,.75);margin-top:6px">${settled ? (t.status === 'void' ? 'Mise remboursée' : `Résultat : ${signedMoney(p, b)} · retour ${money(t.settledReturn, b)}`) : 'Mise × cote = gain possible'}</div>
     </section>
-    ${(t.selections || []).length ? `<h3>Sélections</h3><div class="list">${t.selections.map((s) => `<div class="item"><div class="grow"><div class="item-title">${esc(s.event || '—')}</div><div class="muted small">${esc([s.market, s.pick].filter(Boolean).join(' · '))}</div></div><div>${s.odds || ''}</div></div>`).join('')}</div>` : ''}
+    ${info.length ? `<section class="card"><div class="kv">${info.map(([k, v]) => `<div><span class="lbl">${k}</span><b>${v}</b></div>`).join('')}</div></section>` : ''}
+    ${(t.selections || []).length ? `<div class="sec">${t.selections.length > 1 ? `Sélections <span class="count">${t.selections.length}</span>` : 'Sélection'}</div><div class="list">${t.selections.map((s) => `<div class="item"><div class="grow"><div class="item-title">${esc(s.event || '—')}</div><div class="muted small">${esc([s.market, s.pick].filter(Boolean).join(' · '))}</div></div><div class="amt">${s.odds ? oddsTxt(s.odds) : ''}</div></div>`).join('')}</div>` : ''}
     ${scoreSection(t)}
-    <h3>Résultat</h3>
-    <p class="small muted">Indique le statut affiché par ${esc(t.bookmaker || 'le bookmaker')}. Si tu n'es pas sûr, choisis « À vérifier » : rien ne sera compté.</p>
-    <div class="settle">
-      <button class="btn ${t.status === 'won' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="won">Gagné</button>
-      <button class="btn ${t.status === 'lost' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="lost">Perdu</button>
-      <button class="btn ${t.status === 'void' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="void">Remboursé</button>
-      <button class="btn ${t.status === 'cashout' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="cashout">Cash-out</button>
-      <button class="btn ${t.status === 'review' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="review">À vérifier</button>
-      <button class="btn ${t.status === 'pending' ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="pending">En cours</button>
-    </div>
-    ${t.imageId ? `<h3>Capture d'origine</h3><div class="shot"><img data-img="${t.imageId}" alt="Capture"></div>` : ''}
-    <h3>Historique</h3><div class="list">${logs.map((l) => `<div class="item small"><div class="grow">${esc(l.action.replace(/_/g, ' '))}${l.summary ? ` — ${esc(l.summary)}` : ''}</div><div class="muted">${fmtDateTime(l.date)}</div></div>`).join('')}</div>
-    <button class="btn danger ghost mt" data-act="delete-ticket" data-id="${id}">Supprimer ce ticket</button>`;
+    <div class="sec">Résultat</div>
+    <p class="small muted" style="margin-top:-4px">Indique ce qu'affiche ${esc(t.bookmaker || 'ton bookmaker')}. Pas sûr ? « À vérifier » : rien n'est compté.</p>
+    <div class="settle">${resBtn('won', 'Gagné')}${resBtn('lost', 'Perdu')}${resBtn('void', 'Remboursé')}${resBtn('cashout', 'Cash-out')}${resBtn('review', 'À vérifier')}${resBtn('pending', 'En cours')}</div>
+    ${t.imageId ? `<details class="fold"><summary>Capture d'origine</summary><div class="fold-body"><div class="shot"><img data-img="${t.imageId}" alt="Capture"></div></div></details>` : ''}
+    <details class="fold"><summary>Historique du pari <small>· ${logs.length}</small></summary><div class="fold-body"><div class="list">${logs.map((l) => `<div class="item small"><div class="grow">${esc(l.action.replace(/_/g, ' '))}${l.summary ? ` — <span class="muted">${esc(l.summary)}</span>` : ''}</div><div class="muted tiny">${fmtDateTime(l.date)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div></div></details>
+    <button class="btn danger ghost block mt" data-act="delete-ticket" data-id="${id}">Supprimer ce pari</button>`;
 };
 
 let histFilter = { b: '', bm: '', sport: '', status: '', period: '', dateOn: 'settled', from: '', to: '', tab: 'tickets' };
 const pctTxt = (r) => (r == null ? '—' : `${r >= 0 ? '+' : ''}${(r * 100).toFixed(1).replace('.', ',')} %`);
-const signed = (n) => `<span class="${n > 0 ? 'pos' : n < 0 ? 'neg' : ''}">${n > 0 ? '+' : ''}${fmtMoney(n, S.settings.currency)}</span>`;
+const signed = (n) => signedMoney(n, null);
 const monthName = (k) => { const [y, m] = k.split('-'); return new Date(Number(y), Number(m) - 1, 1).toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }); };
 
 function histFilters(f) {
   const opts = (arr, sel) => arr.map(([v, l]) => `<option value="${esc(v)}" ${sel === v ? 'selected' : ''}>${esc(l)}</option>`).join('');
   const bms = [...new Set(S.tickets.map((t) => t.bookmaker).filter(Boolean))];
   const sports = [...new Set(S.tickets.map((t) => t.sport).filter(Boolean))];
-  return `<form id="hist-form" class="filters">
-      <select name="b"><option value="">Tous mes paris</option>${opts([['montantes', 'Toutes les montantes'], ...S.bankrolls.map((b) => [b.id, b.name]), ['none', 'Hors montante']], f.b)}</select>
-      <select name="period">${opts([['', 'Depuis le début'], ['7', '7 derniers jours'], ['30', '30 derniers jours'], ['month', 'Ce mois-ci'], ['year', 'Cette année'], ['custom', 'Dates précises…']], f.period)}</select>
-      <select name="bm"><option value="">Tous bookmakers</option>${opts(bms.map((x) => [x, x]), f.bm)}</select>
-      <select name="sport"><option value="">Tous sports</option>${opts(sports.map((x) => [x, x]), f.sport)}</select>
-      ${f.tab === 'tickets' ? `<select name="status"><option value="">Tous statuts</option>${opts(Object.entries(STATUS_LABEL), f.status)}</select>` : ''}
-      ${f.period ? `<select name="dateOn">${opts([['settled', 'Date de règlement'], ['placed', 'Date du pari']], f.dateOn)}</select>` : ''}
-      ${f.period === 'custom' ? `<input type="date" name="from" value="${f.from}" aria-label="Du"><input type="date" name="to" value="${f.to}" aria-label="Au">` : ''}
+  const extra = [f.bm, f.sport, f.tab === 'tickets' ? f.status : ''].filter(Boolean).length;
+  return `<form id="hist-form">
+      <div class="filters">
+        <select name="b"><option value="">Tous mes paris</option>${opts([['montantes', 'Toutes les montantes'], ...S.bankrolls.map((b) => [b.id, b.name]), ['none', 'Hors montante']], f.b)}</select>
+        <select name="period">${opts([['', 'Depuis le début'], ['7', '7 derniers jours'], ['30', '30 derniers jours'], ['month', 'Ce mois-ci'], ['year', 'Cette année'], ['custom', 'Dates précises…']], f.period)}</select>
+        ${f.period === 'custom' ? `<input type="date" name="from" value="${f.from}" aria-label="Du"><input type="date" name="to" value="${f.to}" aria-label="Au">` : ''}
+      </div>
+      <details class="more-filters" ${extra ? 'open' : ''}><summary>Plus de filtres${extra ? ` · ${extra}` : ''}</summary><div class="filters" style="margin-top:8px">
+        <select name="bm"><option value="">Tous bookmakers</option>${opts(bms.map((x) => [x, x]), f.bm)}</select>
+        <select name="sport"><option value="">Tous sports</option>${opts(sports.map((x) => [x, x]), f.sport)}</select>
+        ${f.tab === 'tickets' ? `<select name="status"><option value="">Tous résultats</option>${opts(Object.entries(STATUS_LABEL), f.status)}</select>` : ''}
+        ${f.period ? `<select name="dateOn">${opts([['settled', 'Date de règlement'], ['placed', 'Date du pari']], f.dateOn)}</select>` : ''}
+      </div></details>
     </form>`;
 }
 
 function profitChart(points) {
-  if (points.length < 3) return '';
-  const W = 320; const H = 130; const pad = 8;
+  if (points.length < 3) return '<p class="small muted">La courbe apparaît à partir de 2 paris réglés.</p>';
+  const W = 320; const H = 140; const pad = 8;
   const vals = points.map((p) => p.value); const max = Math.max(0, ...vals); const min = Math.min(0, ...vals); const span = max - min || 1;
   const x = (i) => pad + (i * (W - 2 * pad)) / (points.length - 1);
   const y = (v) => H - pad - ((v - min) / span) * (H - 2 * pad);
   const d = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join(' ');
   const last = vals[vals.length - 1];
+  const col = last >= 0 ? '#b8e86a' : '#ff7a90';
+  const area = `${d} L${x(points.length - 1).toFixed(1)},${y(0).toFixed(1)} L${x(0).toFixed(1)},${y(0).toFixed(1)} Z`;
   return `<svg viewBox="0 0 ${W} ${H}" class="chart tall" preserveAspectRatio="none">
+      <defs><linearGradient id="gp" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".35"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient></defs>
       <line x1="0" x2="${W}" y1="${y(0).toFixed(1)}" y2="${y(0).toFixed(1)}" class="zero"/>
-      <path d="${d}" class="${last >= 0 ? 'l2' : 'l3'}"/></svg>
-    <div class="row between small muted"><span>${fmtDate(points[1].date)}</span><span>max ${fmtMoney(max, S.settings.currency)} · min ${fmtMoney(min, S.settings.currency)}</span></div>`;
+      <path d="${area}" class="area" fill="url(#gp)"/><path d="${d}" class="${last >= 0 ? 'l2' : 'l3'}"/></svg>
+    <div class="row between tiny muted"><span>${fmtDate(points[1].date)}</span><span>plus haut ${fmtMoney(max, S.settings.currency)} · plus bas ${fmtMoney(min, S.settings.currency)}</span></div>`;
 }
 
 function groupTable(title, rows, label = (k) => k) {
   if (!rows.length) return '';
-  return `<section class="card"><div class="dash-title">${title}</div><table class="paliers stats">
+  return `<details class="fold"><summary>${title} <small>· ${rows.length}</small></summary><div class="fold-body" style="overflow-x:auto"><table class="paliers stats">
     <thead><tr><th></th><th>Paris</th><th>Misé</th><th>Bénéfice</th><th>ROI</th><th>Réussite</th></tr></thead><tbody>
     ${rows.map((g) => `<tr><td class="k">${esc(label(g.key))}</td><td>${g.count}</td><td>${fmtMoney(g.staked, S.settings.currency)}</td><td>${signed(g.profit)}</td><td>${pctTxt(g.roi)}</td><td>${g.winRate == null ? '—' : `${Math.round(g.winRate * 100)} %`}</td></tr>`).join('')}
-    </tbody></table></section>`;
+    </tbody></table></div></details>`;
 }
 
 function statsView(list) {
   const s = computeStats(list);
-  if (!s.count) return `<p class="muted">Aucun pari réglé avec ces filtres.${s.pending ? ` (${s.pending} en cours ou à vérifier, pas encore comptés.)` : ''}</p>`;
+  if (!s.count) return `<section class="card empty"><p class="muted">Aucun pari réglé avec ces filtres.${s.pending ? ` ${plural(s.pending, 'pari')} en cours, pas encore compté${s.pending > 1 ? 's' : ''}.` : ''}</p></section>`;
   const st = s.streaks; const dd = s.curve.maxDrawdown;
-  const cur = st.current ? `${st.current.n} ${st.current.type === 'W' ? 'gagné' : 'perdu'}${st.current.n > 1 ? 's' : ''} d'affilée` : '—';
-  return `<section class="card dash">
-      <div class="dash-title">Bilan</div>
-      <div class="grid3">
-        <div><span class="lbl">Bénéfice net</span><b>${signed(s.profit)}</b></div>
-        <div><span class="lbl">ROI</span><b class="${s.roi >= 0 ? 'pos' : 'neg'}">${pctTxt(s.roi)}</b></div>
+  const curTxt = st.current ? `${st.current.n} ${st.current.type === 'W' ? 'gagné' : 'perdu'}${st.current.n > 1 ? 's' : ''}` : '—';
+  return `<section class="card hero">
+      <div class="eyebrow">Bénéfice net</div>
+      <div class="huge">${signed(s.profit)}</div>
+      <div class="hero-stats">
+        <div><span class="lbl">ROI</span><b>${pctTxt(s.roi)}</b></div>
         <div><span class="lbl">Réussite</span><b>${s.winRate == null ? '—' : `${Math.round(s.winRate * 100)} %`}</b></div>
         <div><span class="lbl">Paris réglés</span><b>${s.count}</b></div>
-        <div><span class="lbl">Total misé</span><b>${fmtMoney(s.staked, S.settings.currency)}</b></div>
-        <div><span class="lbl">Cote moyenne</span><b>${s.avgOdds ? String(s.avgOdds).replace('.', ',') : '—'}</b></div>
       </div>
-      <p class="small muted">${s.wins} gagnés · ${s.losses} perdus${s.voids ? ` · ${s.voids} remboursés` : ''}${s.pending ? ` · ${s.pending} en cours (pas comptés)` : ''}. ROI = bénéfice ÷ total misé.</p>
-      <div class="dash-title">Séries</div>
-      <div class="grid3">
-        <div><span class="lbl">Meilleure série</span><b class="pos">${st.longestWin} gagné${st.longestWin > 1 ? 's' : ''}</b></div>
-        <div><span class="lbl">Pire série</span><b class="neg">${st.longestLoss} perdu${st.longestLoss > 1 ? 's' : ''}</b></div>
-        <div><span class="lbl">En ce moment</span><b>${cur}</b></div>
-      </div>
-      <div class="dash-title">Plus forte baisse (drawdown)</div>
-      <p><b class="neg">${dd.amount ? `−${fmtMoney(dd.amount, S.settings.currency)}` : 'Aucune'}</b>${dd.amount ? ` <span class="small muted">${fmtDate(dd.from) === fmtDate(dd.to) ? `le ${fmtDate(dd.to)}` : `du ${fmtDate(dd.from)} au ${fmtDate(dd.to)}`}</span>` : ''}</p>
-      <p class="small muted">C'est ce que ton bénéfice a perdu au pire moment, depuis son plus haut. Ça montre le creux qu'il faut pouvoir encaisser.</p>
     </section>
-    <section class="card"><div class="dash-title">Bénéfice cumulé</div>${profitChart(s.curve.points)}</section>
+    <section class="card"><div class="dash-title">Ton bénéfice au fil du temps</div>${profitChart(s.curve.points)}</section>
+    <div class="tiles">
+      <div class="tile hl"><span class="lbl">Meilleure série</span><b class="pos">${plural(st.longestWin, 'gagné')}</b></div>
+      <div class="tile ${st.longestLoss ? 'hl-neg' : ''}"><span class="lbl">Pire série</span><b class="${st.longestLoss ? 'neg' : ''}">${plural(st.longestLoss, 'perdu')}</b></div>
+      <div class="tile"><span class="lbl">En ce moment</span><b>${curTxt}</b></div>
+    </div>
+    <div class="tiles two" style="margin-top:8px">
+      <div class="tile"><span class="lbl">Total misé</span><b>${fmtMoney(s.staked, S.settings.currency)}</b></div>
+      <div class="tile"><span class="lbl">Cote moyenne</span><b>${s.avgOdds ? oddsTxt(s.avgOdds) : '—'}</b></div>
+    </div>
+    <section class="card"><div class="row between"><span class="lbl">Pire creux (drawdown)</span><b class="${dd.amount ? 'neg' : 'pos'}">${dd.amount ? `−${fmtMoney(dd.amount, S.settings.currency)}` : 'Aucun'}</b></div>
+      <p class="tiny muted" style="margin-bottom:0">${dd.amount ? `${fmtDate(dd.from) === fmtDate(dd.to) ? `Le ${fmtDate(dd.to)}` : `Du ${fmtDate(dd.from)} au ${fmtDate(dd.to)}`} : ce que ton bénéfice a perdu depuis son plus haut.` : 'Ton bénéfice n\'a jamais reculé depuis son plus haut.'}</p></section>
+    <div class="sec">Dans le détail</div>
     ${groupTable('Par mois', s.byMonth, monthName)}
     ${groupTable('Par bookmaker', s.byBookmaker)}
     ${groupTable('Par sport', s.bySport)}
     ${groupTable('Simple ou combiné', s.byType)}
     ${groupTable('Par tranche de cote', s.byOdds)}
-    ${s.best || s.worst ? `<section class="card"><div class="dash-title">Extrêmes</div><div class="list">
-      ${s.best ? `<a class="item" href="#/t/${s.best.t.id}"><div class="grow small">Plus gros gain<div class="item-title">${esc(ticketTitle(s.best.t))}</div></div><div>${signed(s.best.p)}</div></a>` : ''}
-      ${s.worst ? `<a class="item" href="#/t/${s.worst.t.id}"><div class="grow small">Plus grosse perte<div class="item-title">${esc(ticketTitle(s.worst.t))}</div></div><div>${signed(s.worst.p)}</div></a>` : ''}
-    </div></section>` : ''}
-    <p class="small muted">Ces chiffres décrivent le passé : ils ne prédisent pas les prochains résultats.</p>`;
+    ${s.best || s.worst ? `<div class="sec">Records</div><div class="list">
+      ${s.best ? `<a class="item" href="#/t/${s.best.t.id}"><div class="ico won">★</div><div class="grow"><div class="tiny muted">Plus gros gain</div><div class="item-title">${esc(ticketTitle(s.best.t))}</div></div><div class="amt">${signed(s.best.p)}</div></a>` : ''}
+      ${s.worst && s.worst.p < 0 ? `<a class="item" href="#/t/${s.worst.t.id}"><div class="ico lost">↓</div><div class="grow"><div class="tiny muted">Plus grosse perte</div><div class="item-title">${esc(ticketTitle(s.worst.t))}</div></div><div class="amt">${signed(s.worst.p)}</div></a>` : ''}
+    </div>` : ''}
+    <p class="tiny faint center mt">Ces chiffres décrivent le passé : ils ne prédisent pas les prochains résultats.</p>`;
 }
 
 views.history = () => {
   const f = histFilter;
-  const tabs = `<div class="tabs"><button class="${f.tab === 'tickets' ? 'on' : ''}" data-act="hist-tab" data-tab="tickets">Tickets</button><button class="${f.tab === 'stats' ? 'on' : ''}" data-act="hist-tab" data-tab="stats">Stats</button><button class="${f.tab === 'audit' ? 'on' : ''}" data-act="hist-tab" data-tab="audit">Journal</button></div>`;
+  const tabs = `<div class="tabs"><button class="${f.tab === 'tickets' ? 'on' : ''}" data-act="hist-tab" data-tab="tickets">Paris</button><button class="${f.tab === 'stats' ? 'on' : ''}" data-act="hist-tab" data-tab="stats">Stats</button><button class="${f.tab === 'audit' ? 'on' : ''}" data-act="hist-tab" data-tab="audit">Journal</button></div>`;
+  const head = `<header class="top"><h1>Historique</h1>${f.tab === 'tickets' ? '<button class="btn small push" data-act="export-csv-list">⤓ CSV</button>' : ''}</header>`;
   if (f.tab === 'audit') {
-    return `<header class="top"><h1>Historique</h1></header>${tabs}<div class="list">${S.audit.slice().reverse().map((l) => `<div class="item small"><div class="grow">${esc(l.action.replace(/_/g, ' '))}${l.summary ? ` — ${esc(l.summary)}` : ''}${l.bankrollId ? ` <span class="muted">(${esc(bk(l.bankrollId)?.name || '')})</span>` : ''}</div><div class="muted">${fmtDateTime(l.date)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div>`;
+    return `${head}${tabs}<p class="tiny faint" style="margin:-4px 2px 10px">Tout ce qui a été fait dans Piton, dans l'ordre. Rien n'est jamais effacé.</p><div class="list">${S.audit.slice().reverse().map((l) => `<div class="item small"><div class="grow">${esc(l.action.replace(/_/g, ' '))}${l.summary ? ` — <span class="muted">${esc(l.summary)}</span>` : ''}${l.bankrollId ? ` <span class="vio">· ${esc(bk(l.bankrollId)?.name || '')}</span>` : ''}</div><div class="muted tiny">${fmtDateTime(l.date)}</div></div>`).join('') || '<p class="muted">Vide.</p>'}</div>`;
   }
+  if (f.tab === 'stats') return `${head}${tabs}${histFilters(f)}${statsView(filterTickets(S.tickets, { ...f, status: '' }))}`;
   const list = filterTickets(S.tickets, f);
-  if (f.tab === 'stats') return `<header class="top"><h1>Statistiques</h1></header>${tabs}${histFilters(f)}${statsView(filterTickets(S.tickets, { ...f, status: '' }))}`;
   const key = (t) => (f.dateOn === 'placed' ? t.createdAt : settledDate(t) || t.createdAt) || '';
   list.sort((a, b) => key(b).localeCompare(key(a)));
   const s = summary(list);
-  return `<header class="top"><h1>Historique</h1><button class="btn small push" data-act="export-csv-list">Exporter en CSV</button></header>${tabs}${histFilters(f)}
-    <div class="card grid3 small"><div><span class="lbl">Tickets</span>${list.length}</div><div><span class="lbl">Misé (réglés)</span>${fmtMoney(s.staked, S.settings.currency)}</div><div><span class="lbl">Bénéfice</span>${signed(s.profit)}</div></div>
-    <div class="list">${list.map(ticketRow).join('') || '<p class="muted">Aucun ticket.</p>'}</div>`;
+  return `${head}${tabs}${histFilters(f)}
+    <div class="tiles" style="margin-top:12px">
+      <div class="tile"><span class="lbl">Paris</span><b>${list.length}</b></div>
+      <div class="tile"><span class="lbl">Misé (réglés)</span><b>${fmtMoney(s.staked, S.settings.currency)}</b></div>
+      <div class="tile ${s.profit > 0 ? 'hl' : s.profit < 0 ? 'hl-neg' : ''}"><span class="lbl">Bénéfice</span><b>${signed(s.profit)}</b></div>
+    </div>
+    <div class="list" style="margin-top:12px">${list.map(ticketRow).join('') || '<p class="muted">Aucun pari.</p>'}</div>`;
 };
 
-views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a><h1>Réglages</h1></header>
+views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a><h1 class="grow">Réglages</h1></header>
   ${serverSettings()}
   ${backupSettings()}
   ${pushSettings()}
@@ -1015,7 +1092,7 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
-  <p class="small muted center">Piton v1.3 · usage personnel</p>`;
+  <p class="small muted center">Piton v1.4 · usage personnel</p>`;
 
 // ---------------- Bookmakers ----------------
 /** Champ « chez quel bookmaker » pour un mouvement d'argent d'une montante. */
@@ -1030,58 +1107,63 @@ function bmField(b, selected) {
 }
 
 const balTxt = (n) => fmtMoney(n, S.settings.currency);
-const bmTabs = () => `<div class="tabs"><a class="${location.hash.startsWith('#/books') ? '' : 'on'}" href="#/bankrolls">Montantes</a><a class="${location.hash.startsWith('#/books') ? 'on' : ''}" href="#/books">Bookmakers</a></div>`;
-
 views.books = (key) => {
   const { list, total } = allAccounts(S);
-  const head = `<header class="top"><h1>Bookmakers</h1><button class="btn small primary push" data-act="bm-add">＋ Ajouter</button></header>${bmTabs()}`;
+  const head = `<header class="top"><h1>Bankroll<span class="sub">Ton argent chez les bookmakers</span></h1><button class="btn small primary push" data-act="bm-add">＋ Ajouter</button></header>`;
   if (!list.length) {
-    return `${head}<section class="card empty"><p>Ajoute les bookmakers où tu joues (Winamax, Betclic…). Chacun aura son onglet avec son solde, ses paris et ses stats.</p>
-      <button class="btn primary" data-act="bm-add">Ajouter un bookmaker</button></section>`;
+    return `${head}<section class="card hero"><div class="eyebrow">Ta bankroll</div><div class="big" style="margin:6px 0">Ajoute tes bookmakers</div>
+      <p style="position:relative;z-index:1;color:rgba(243,239,254,.8)">Winamax, Betclic… Chacun a son solde, ses paris et ses chiffres. Piton vérifie que ses calculs collent avec ce que tu vois dans l'appli.</p>
+      <button class="btn primary block mt" style="position:relative;z-index:1" data-act="bm-add">Ajouter un bookmaker</button></section>`;
   }
   const cur = list.find((a) => a.key === key) || list[0];
-  const tabs = `<div class="bm-tabs">${list.map((a) => `<a class="${a.key === cur.key ? 'on' : ''}" href="#/books/${encodeURIComponent(a.key || '_')}"><span>${esc(a.name)}</span><small>${balTxt(a.balance)}</small></a>`).join('')}</div>`;
   const s = cur.stats; const name = cur.name; const k = encodeURIComponent(cur.key || '_');
   const recent = [...cur.tickets].sort((a, b) => (b.settledAt || b.createdAt || '').localeCompare(a.settledAt || a.createdAt || ''));
   const open = recent.filter((t) => !isSettled(t.status));
   const moveLabel = { deposit: 'Dépôt', withdrawal: 'Retrait', correction: 'Ajustement' };
-  const moves = [...cur.moves].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 15);
+  const moves = [...cur.moves].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 20);
   const sign = (t) => (t.type === TX.WITHDRAWAL ? -t.amount : t.amount);
+  const c = S.settings.currency;
+  const check = cur.key === ''
+    ? '<div class="check-line bad">⚠️ <span>Paris ou mouvements sans bookmaker : ouvre-les et indique le bookmaker.</span></div>'
+    : cur.reported
+      ? `<div class="check-line ${cur.diff ? 'bad' : 'ok'}">${cur.diff ? '⚠️' : '✅'} <span>${cur.diff ? `Écart de <b>${cur.diff > 0 ? '+' : ''}${balTxt(cur.diff)}</b> avec le solde que tu as noté le ${fmtDate(cur.reported.date)} (${balTxt(cur.reported.amount)}).` : `Identique au solde de ${esc(name)} noté le ${fmtDate(cur.reported.date)}.`}</span></div>`
+      : `<div class="check-line">💡 <span>Note le solde affiché dans ${esc(name)} : Piton vérifiera que ses calculs collent.</span></div>`;
   return `${head}
-    <section class="card hero"><div><span class="lbl">Total chez tes bookmakers</span><div class="big">${balTxt(total.balance)}</div></div>
-      <div class="right"><span class="lbl">En jeu</span><div>${balTxt(total.inPlay)}</div></div></section>
-    ${tabs}
-    <section class="card dash">
-      <div class="row between"><div><span class="lbl">Solde chez ${esc(name)} (calculé)</span><div class="big">${balTxt(cur.balance)}</div></div>
-        <div class="right"><span class="lbl">En jeu</span><div>${balTxt(cur.inPlay)}</div></div></div>
-      ${cur.key === '' ? '<p class="small warn">Tickets ou mouvements sans bookmaker : ouvre-les et indique le bookmaker pour qu\'ils rejoignent le bon onglet.</p>' : cur.reported
-        ? `<p class="small">Solde réel indiqué le ${fmtDate(cur.reported.date)} : <b>${balTxt(cur.reported.amount)}</b>${cur.diff ? ` · <span class="warn">écart de ${cur.diff > 0 ? '+' : ''}${balTxt(cur.diff)} avec le calcul</span>` : ' · <span class="pos">identique ✓</span>'}</p>`
-        : '<p class="small muted">Indique le solde affiché dans l\'appli du bookmaker : Piton vérifiera que ses calculs collent.</p>'}
-      ${cur.balance < 0 && cur.key !== '' ? '<p class="small warn">Solde négatif : il manque sûrement un dépôt, ou l\'argent que tu avais déjà là-bas. Touche « Mon solde réel » pour partir du bon montant.</p>' : ''}
-      <div class="row gap wrap mt">
-        ${cur.key !== '' ? `<button class="btn small primary" data-act="bm-real" data-k="${k}">Mon solde réel</button>` : ''}
-        ${cur.key !== '' ? `<button class="btn small" data-act="bm-move" data-k="${k}" data-type="deposit">Dépôt</button><button class="btn small" data-act="bm-move" data-k="${k}" data-type="withdrawal">Retrait</button>` : ''}
-      </div>
-      <div class="dash-title">Argent</div>
-      <div class="grid3">
-        <div><span class="lbl">Déposé</span><b>${balTxt(cur.deposits)}</b></div>
-        <div><span class="lbl">Retiré</span><b class="pos">${balTxt(cur.withdrawals)}</b></div>
-        <div><span class="lbl">Ajustements</span><b>${balTxt(cur.adjustments)}</b></div>
-      </div>
-      <div class="dash-title">Paris</div>
-      <div class="grid3">
-        <div><span class="lbl">Bénéfice</span><b class="${s.profit >= 0 ? 'pos' : 'neg'}">${s.profit > 0 ? '+' : ''}${balTxt(s.profit)}</b></div>
-        <div><span class="lbl">ROI</span><b>${s.roi == null ? '—' : `${(s.roi * 100).toFixed(1).replace('.', ',')} %`}</b></div>
-        <div><span class="lbl">Réussite</span><b>${s.winRate == null ? '—' : `${Math.round(s.winRate * 100)} %`}</b></div>
-        <div><span class="lbl">Paris réglés</span><b>${s.count}</b></div>
-        <div><span class="lbl">Total misé</span><b>${balTxt(cur.staked)}</b></div>
-        <div><span class="lbl">Montante / à côté</span><b>${cur.montanteTickets} / ${cur.outsideTickets}</b></div>
+    <section class="card hero">
+      <div class="eyebrow">Bankroll totale</div>
+      <div class="huge">${fmtMoney(total.balance, c)}</div>
+      <div class="hero-stats">
+        <div><span class="lbl">En jeu</span><b>${fmtMoney(total.inPlay, c)}</b></div>
+        <div><span class="lbl">Bénéfice</span><b style="color:${total.profit >= 0 ? 'var(--pista)' : 'var(--neg)'}">${total.profit > 0 ? '+' : ''}${fmtMoney(total.profit, c)}</b></div>
+        <div><span class="lbl">Bookmakers</span><b>${list.filter((a) => a.key).length}</b></div>
       </div>
     </section>
-    ${open.length ? `<h3>En cours chez ${esc(name)}</h3><div class="list">${open.map(ticketRow).join('')}</div>` : ''}
-    <h3>Derniers paris</h3><div class="list">${recent.filter((t) => isSettled(t.status)).slice(0, 10).map(ticketRow).join('') || '<p class="muted">Aucun pari réglé.</p>'}</div>
-    ${cur.key !== '' && recent.length > 10 ? `<button class="btn small ghost mt" data-act="bm-history" data-name="${esc(name)}">Tout voir dans l'historique</button>` : ''}
-    <h3>Mouvements d'argent</h3><div class="list">${moves.map((t) => `<div class="item small"><div class="grow">${moveLabel[t.type]}${t.bankrollId ? ` · ${esc(bk(t.bankrollId)?.name || '')}` : ' · hors montante'}${t.note ? ` — <span class="muted">${esc(t.note)}</span>` : ''}<div class="muted">${fmtDateTime(t.date)}</div></div><div class="${sign(t) >= 0 ? 'pos' : 'neg'}">${sign(t) >= 0 ? '+' : ''}${balTxt(sign(t))}</div></div>`).join('') || '<p class="muted">Aucun dépôt ni retrait noté chez ce bookmaker.</p>'}</div>`;
+    <div class="bm-tabs">${list.map((a) => `<a class="${a.key === cur.key ? 'on' : ''}" href="#/books/${encodeURIComponent(a.key || '_')}"><span>${esc(a.name)}</span><small>${balTxt(a.balance)}</small></a>`).join('')}</div>
+    <section class="card">
+      <div class="row between"><div><span class="lbl">Solde chez ${esc(name)}</span><div class="big">${balTxt(cur.balance)}</div></div>
+        ${cur.inPlay > 0 ? `<div class="right"><span class="lbl">En jeu</span><b>${balTxt(cur.inPlay)}</b></div>` : ''}</div>
+      ${check}
+      ${cur.balance < 0 && cur.key !== '' ? '<p class="small warn">Solde négatif : il manque sûrement un dépôt ou l\'argent que tu avais déjà là-bas. Touche « Mon solde réel ».</p>' : ''}
+      ${cur.key !== '' ? `<div class="row gap mt"><button class="btn small primary grow" data-act="bm-real" data-k="${k}">Solde réel</button>
+        <button class="btn small grow" data-act="bm-move" data-k="${k}" data-type="deposit">Dépôt</button><button class="btn small grow" data-act="bm-move" data-k="${k}" data-type="withdrawal">Retrait</button></div>` : ''}
+    </section>
+    <div class="tiles">
+      <div class="tile ${s.profit > 0 ? 'hl' : s.profit < 0 ? 'hl-neg' : ''}"><span class="lbl">Bénéfice</span><b class="${s.profit > 0 ? 'pos' : s.profit < 0 ? 'neg' : ''}">${s.profit > 0 ? '+' : ''}${balTxt(s.profit)}</b></div>
+      <div class="tile"><span class="lbl">ROI</span><b>${s.roi == null ? '—' : `${(s.roi * 100).toFixed(1).replace('.', ',')} %`}</b></div>
+      <div class="tile"><span class="lbl">Réussite</span><b>${s.winRate == null ? '—' : `${Math.round(s.winRate * 100)} %`}</b></div>
+    </div>
+    ${open.length ? `<div class="sec">En cours <span class="count">${open.length}</span></div><div class="list">${open.map(ticketRow).join('')}</div>` : ''}
+    <div class="sec">Derniers paris ${cur.key !== '' && recent.length > 8 ? `<button data-act="bm-history" data-name="${esc(name)}">Tout voir</button>` : ''}</div>
+    <div class="list">${recent.filter((t) => isSettled(t.status)).slice(0, 8).map(ticketRow).join('') || '<p class="muted">Aucun pari réglé.</p>'}</div>
+    <details class="fold"><summary>Détails de l'argent</summary><div class="fold-body"><div class="kv three">
+      <div><span class="lbl">Déposé</span><b>${balTxt(cur.deposits)}</b></div>
+      <div><span class="lbl">Retiré</span><b class="pos">${balTxt(cur.withdrawals)}</b></div>
+      <div><span class="lbl">Ajustements</span><b>${balTxt(cur.adjustments)}</b></div>
+      <div><span class="lbl">Paris réglés</span><b>${s.count}</b></div>
+      <div><span class="lbl">Total misé</span><b>${balTxt(cur.staked)}</b></div>
+      <div><span class="lbl">Montante / à côté</span><b>${cur.montanteTickets} / ${cur.outsideTickets}</b></div>
+    </div></div></details>
+    <details class="fold"><summary>Mouvements d'argent <small>· ${cur.moves.length}</small></summary><div class="fold-body"><div class="list">${moves.map((t) => `<div class="item small"><div class="grow">${moveLabel[t.type]}${t.bankrollId ? ` · ${esc(bk(t.bankrollId)?.name || '')}` : ' · hors montante'}${t.note ? ` — <span class="muted">${esc(t.note)}</span>` : ''}<div class="muted tiny">${fmtDateTime(t.date)}</div></div><div class="amt">${signedMoney(sign(t), null)}</div></div>`).join('') || '<p class="muted">Aucun dépôt ni retrait noté.</p>'}</div></div></details>`;
 };
 
 const accountOf = (k) => { const key = k === '_' ? '' : k; return allAccounts(S).list.find((a) => a.key === key); };
@@ -1159,9 +1241,9 @@ function bankrollForm(b) {
   const r = b?.rules || {};
   const p = b ? planOf(b) : { ...DEFAULT_PLAN };
   const isNew = !b;
-  openSheet(`<h2>${isNew ? 'Nouvelle bankroll' : 'Modifier la bankroll'}</h2>
+  openSheet(`<h2>${isNew ? 'Nouvelle montante' : 'Modifier la montante'}</h2>
     <form id="b-form" class="form">
-      <label>Nom<input name="name" required value="${esc(b?.name || '')}" placeholder="Bankroll Noël"></label>
+      <label>Nom<input name="name" required value="${esc(b?.name || '')}" placeholder="Montante de Noël"></label>
       <div class="grid2">
         ${isNew ? '<label>Capital initial<input name="initial" inputmode="decimal" required placeholder="10"></label>' : ''}
         <label>Objectif<input name="goal" inputmode="decimal" value="${b?.goal || ''}" placeholder="2000"></label>
@@ -1293,7 +1375,7 @@ function depositSheet(b) {
 
 function transferSheet(b) {
   const others = S.bankrolls.filter((x) => x.id !== b.id && x.status !== 'archived');
-  if (!others.length) { toast('Crée une autre bankroll pour faire un transfert.'); return; }
+  if (!others.length) { toast('Crée une autre montante pour faire un transfert.'); return; }
   moneySheet({
     title: `Transfert depuis ${b.name}`, b, confirmLabel: 'Transférer',
     fields: `<label>Vers<select name="to">${others.map((o) => `<option value="${o.id}">${esc(o.name)}</option>`).join('')}</select></label><label>Note<input name="note"></label>`,
@@ -1375,7 +1457,7 @@ async function settle(id, status) {
     toast(`Palier ${plan.lastWon.step} gagné : relais ! Tu as ${money(plan.available, b)}. Retire ${money(plan.withdraw, b)} → palier ${plan.step} : rejoue ${money(plan.stake, b)}.`, 7000);
   } else if (plan && plan.kind === 'ready' && plan.lastWon) {
     toast(`Palier ${plan.lastWon.step} gagné. Pas de retrait : rejoue ${money(plan.stake, b)} (prochain relais à ${money(plan.nextRelayAt, b)}).`, 6000);
-  } else if (status === 'won') toast(`Ticket réglé : GAGNÉ. Mise : ${money(t.stake, b)}. Retour : ${money(newReturn, b)}.${b ? ' Bankroll mise à jour.' : ''}`, 5000);
+  } else if (status === 'won') toast(`Ticket réglé : GAGNÉ. Mise : ${money(t.stake, b)}. Retour : ${money(newReturn, b)}.${b ? ' Montante mise à jour.' : ''}`, 5000);
   else if (status === 'lost') toast(`Ticket réglé : PERDU. Mise perdue : ${money(t.stake, b)}.${b ? ' Capital restant recalculé.' : ''}`, 5000);
   else if (status === 'void') toast('Ticket remboursé : mise rendue.');
   else if (status === 'review') toast('Marqué « À vérifier » : rien n\'est compté.');
@@ -1493,7 +1575,7 @@ function route() {
   switch (parts[0]) {
     case 'bankrolls': return { name: 'bankrolls', html: views.bankrolls() };
     case 'b': return { name: 'bankrolls', html: views.bankroll(parts[1]) };
-    case 'books': return { name: 'bankrolls', html: views.books(parts[1] ? decodeURIComponent(parts[1]).replace(/^_$/, '') : undefined) };
+    case 'books': return { name: 'books', html: views.books(parts[1] ? decodeURIComponent(parts[1]).replace(/^_$/, '') : undefined) };
     case 't': return { name: 'history', html: views.ticket(parts[1]) };
     case 'scan': return { name: 'scan', html: views.scan(params) };
     case 'history': return { name: 'history', html: views.history() };
@@ -1591,6 +1673,12 @@ document.addEventListener('click', async (e) => {
       if (!ok) return;
       delete S.settings.backupCode; delete S.settings.backupId; localStorage.removeItem('piton-backup-at'); await persist(); render(); break;
     }
+    case 'more-actions': {
+      const b = bk(id); if (!b) return;
+      const c = await choiceSheet({ title: b.name, body: '<p class="small muted">Autres actions sur cette montante.</p>', options: [['transfer', 'Transférer vers une autre montante', ''], ['simulate', 'Simuler une mise', ''], ['correction', 'Corriger un montant', ''], ['edit', 'Modifier la montante', ''], ['', 'Fermer', 'ghost']] });
+      if (c === 'transfer') transferSheet(b); else if (c === 'simulate') simulateSheet(b); else if (c === 'correction') correctionSheet(b); else if (c === 'edit') bankrollForm(b);
+      break;
+    }
     case 'push-on': enablePush(); break;
     case 'push-off': disablePush(); break;
     case 'push-test': try { const r = await pushApi('/test', {}); toast(r.devices ? 'Test envoyé : la notification arrive dans quelques secondes.' : 'Aucun appareil inscrit : réactive les notifications.', 5000); } catch (e) { toast(`Échec : ${e.message}`, 5000); } break;
@@ -1617,7 +1705,7 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'wipe': {
-      const ok = await confirmSheet({ title: 'Tout effacer ?', body: '<p>Toutes les bankrolls, tickets et captures de ce téléphone seront supprimés définitivement. Exporte une sauvegarde avant si besoin.</p>', ok: 'Tout effacer', danger: true });
+      const ok = await confirmSheet({ title: 'Tout effacer ?', body: '<p>Toutes les montantes, bankrolls, paris et captures de ce téléphone seront supprimés définitivement. Exporte une sauvegarde avant si besoin.</p>', ok: 'Tout effacer', danger: true });
       if (!ok) return;
       for (const k of await db.allImageKeys()) await db.deleteImage(k);
       S = db.emptyState(); await persist(); location.hash = '#/'; render(); break;
