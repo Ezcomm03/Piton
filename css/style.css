@@ -374,3 +374,14 @@ input[type="datetime-local"]::-webkit-date-and-time-value, input[type="date"]::-
 .arch-row { margin-bottom: 10px; }
 .arch-row .mcard { margin-bottom: 6px; }
 .arch-row > .btn { width: 100%; }
+
+/* Glisser une montante : Modifier / Archiver */
+.swipe { position: relative; margin-bottom: 10px; border-radius: 20px; overflow: hidden; }
+.swipe > .mcard { position: relative; z-index: 1; margin-bottom: 0; touch-action: pan-y; transition: transform .25s cubic-bezier(.2, .8, .2, 1); user-select: none; -webkit-user-select: none; }
+.swipe-actions { opacity: 0; transition: opacity .15s; position: absolute; inset: 0 0 0 auto; width: 176px; display: flex; gap: 6px; padding: 6px; padding-left: 14px; justify-content: flex-end; }
+.swipe-actions button { flex: 1; border: 0; border-radius: 15px; font: inherit; font-size: 12.5px; font-weight: 700; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; cursor: pointer; }
+.swipe-actions i { font-style: normal; font-size: 19px; line-height: 1; }
+.sa-edit { background: var(--violet); color: #fff; }
+.sa-del { background: #ff5d76; color: #fff; }
+.sa-back { background: var(--pista); color: var(--pista-ink); }
+.swipe.open .swipe-actions, .swipe.moving .swipe-actions { opacity: 1; }

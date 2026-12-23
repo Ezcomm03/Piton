@@ -613,10 +613,16 @@ function nextLine(b, a = nextAction(b, S.transactions, S.tickets)) {
 function montanteCard(b) {
   const a = nextAction(b, S.transactions, S.tickets);
   const st = computeBankroll(b, S.transactions, S.tickets);
-  return `<a class="mcard ${a.kind === 'withdraw' ? 'action' : ''} ${b.status !== 'active' ? 'off' : ''}" href="#/b/${b.id}">
+  const archived = b.status === 'archived';
+  return `<div class="swipe">
+    <div class="swipe-actions">
+      <button class="sa-edit" data-act="edit-bankroll" data-id="${b.id}"><i>✎</i>Modifier</button>
+      ${archived ? `<button class="sa-back" data-act="unarchive" data-id="${b.id}"><i>↺</i>Remettre</button>` : `<button class="sa-del" data-act="archive" data-id="${b.id}"><i>🗑</i>Archiver</button>`}
+    </div>
+    <a class="mcard ${a.kind === 'withdraw' ? 'action' : ''} ${b.status !== 'active' ? 'off' : ''}" href="#/b/${b.id}">
     ${ring(relayProgress(b, a), { size: 58, stroke: 6, label: a.kind === 'lost' ? '✕' : String(st.step), sub: 'PALIER' })}
     <div class="grow"><div class="name">${esc(b.name)}</div><div class="next">${nextLine(b, a)}</div></div>
-    <div class="amt"><b>${money(pot(st), b)}</b><span>cagnotte</span></div></a>`;
+    <div class="amt"><b>${money(pot(st), b)}</b><span>cagnotte</span></div></a></div>`;
 }
 
 const settingsBtn = '<a class="icon-btn push" href="#/settings" aria-label="Réglages"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></a>';
@@ -661,7 +667,7 @@ views.bankrolls = () => {
     ${groups.map((g) => {
       const list = S.bankrolls.filter((b) => b.status === g);
       if (!list.length) return '';
-      if (g === 'archived') return `<details class="fold"><summary>Archivées <small>· ${list.length}</small></summary><div class="fold-body">${list.map((b) => `<div class="arch-row">${montanteCard(b)}<button class="btn small ghost" data-act="unarchive" data-id="${b.id}">Remettre en cours</button></div>`).join('')}</div></details>`;
+      if (g === 'archived') return `<details class="fold"><summary>Archivées <small>· ${list.length}</small></summary><div class="fold-body"><p class="tiny faint" style="margin:0 2px 10px">Glisse une montante vers la gauche pour la remettre en cours.</p>${list.map((b) => montanteCard(b)).join('')}</div></details>`;
       return `<div class="sec">${label[g]} <span class="count">${list.length}</span></div>${list.map(montanteCard).join('')}`;
     }).join('') || '<section class="card empty"><p class="muted">Aucune montante pour l\'instant.</p><button class="btn primary" data-act="new-bankroll">Créer une montante</button></section>'}
     <p class="tiny faint center mt">Seuls les paris rattachés à une montante y sont comptés. Tes autres paris restent « hors montante ».</p>`;
@@ -1094,7 +1100,7 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
-  <p class="small muted center">Piton v1.4.2 · usage personnel</p>`;
+  <p class="small muted center">Piton v1.4.3 · usage personnel</p>`;
 
 // ---------------- Bookmakers ----------------
 /** Champ « chez quel bookmaker » pour un mouvement d'argent d'une montante. */
@@ -1248,7 +1254,7 @@ async function setMontanteStatus(b, status) {
   log(status === 'archived' ? 'montante_archivée' : 'montante_réactivée', { bankrollId: b.id, summary: b.name });
   await persist();
   toast(status === 'archived' ? `« ${b.name} » archivée. Tu la retrouves en bas de l'onglet Montantes.` : `« ${b.name} » est de nouveau en cours.`);
-  if (status === 'archived') location.hash = '#/bankrolls'; else render();
+  if (status === 'archived' && location.hash.startsWith('#/b/')) location.hash = '#/bankrolls'; else render();
 }
 async function archiveMontante(b) {
   if (!b) return;
@@ -1625,6 +1631,48 @@ function render() {
 }
 
 // ---------------- Événements ----------------
+// ---------------- Glisser une montante vers la gauche ----------------
+const SWIPE_W = 168;
+let swipe = null; // { card, x0, y0, dx, base, locked }
+const closeSwipes = (except) => document.querySelectorAll('.swipe.open').forEach((s) => { if (s !== except) { s.classList.remove('open'); s.querySelector('.mcard').style.transform = ''; } });
+document.addEventListener('pointerdown', (e) => {
+  const card = e.target.closest('.swipe > .mcard');
+  if (!card) { if (!e.target.closest('.swipe-actions')) closeSwipes(); return; }
+  closeSwipes(card.parentElement);
+  swipe = { card, x0: e.clientX, y0: e.clientY, dx: 0, base: card.parentElement.classList.contains('open') ? -SWIPE_W : 0, locked: null };
+});
+document.addEventListener('pointermove', (e) => {
+  if (!swipe) return;
+  const dx = e.clientX - swipe.x0; const dy = e.clientY - swipe.y0;
+  if (swipe.locked === null && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) swipe.locked = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+  if (swipe.locked !== 'x') return;
+  swipe.dx = dx;
+  const x = Math.max(-SWIPE_W - 30, Math.min(0, swipe.base + dx));
+  swipe.card.style.transition = 'none'; swipe.card.parentElement.classList.add('moving');
+  swipe.card.style.transform = `translateX(${x}px)`;
+});
+const endSwipe = () => {
+  if (!swipe) return;
+  const { card, base, dx, locked } = swipe; swipe = null;
+  card.style.transition = ''; card.parentElement.classList.remove('moving');
+  if (locked !== 'x') return;
+  const open = base + dx < -SWIPE_W / 2.5;
+  card.parentElement.classList.toggle('open', open);
+  card.style.transform = open ? `translateX(${-SWIPE_W}px)` : '';
+  card.dataset.swiped = '1'; setTimeout(() => { delete card.dataset.swiped; }, 350);
+};
+document.addEventListener('pointerup', endSwipe);
+document.addEventListener('pointercancel', endSwipe);
+// Un glissement n'ouvre pas la montante ; un toucher sur une carte ouverte la referme.
+document.addEventListener('click', (e) => {
+  const card = e.target.closest('.swipe > .mcard');
+  if (!card) return;
+  if (card.dataset.swiped || card.parentElement.classList.contains('open')) {
+    e.preventDefault(); e.stopPropagation();
+    if (!card.dataset.swiped) closeSwipes();
+  }
+}, true);
+
 document.addEventListener('click', async (e) => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
