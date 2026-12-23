@@ -154,7 +154,7 @@ export default {
           return json(await tick(env));
         }
         case 'POST /ai/read': {
-          if (!(await authorize(req, env))) return json({ error: 'Non autorisé' }, 403);
+          if (!(await authorize(req, env, { claim: true }))) return json({ error: 'Ce serveur appartient déjà à un autre téléphone.' }, 403);
           if (!env.GEMINI_API_KEY) return json({ error: 'IA non configurée sur le serveur' }, 501);
           const { image, mime } = await req.json();
           if (typeof image !== 'string' || !image || image.length > MAX_IMAGE) return json({ error: 'Image invalide ou trop lourde' }, 400);
@@ -166,7 +166,7 @@ export default {
           return json({ ticket: normalizeRead(raw) });
         }
         case 'POST /ai/check': {
-          if (!(await authorize(req, env))) return json({ error: 'Non autorisé' }, 403);
+          if (!(await authorize(req, env, { claim: true }))) return json({ error: 'Ce serveur appartient déjà à un autre téléphone.' }, 403);
           if (!env.GEMINI_API_KEY) return json({ error: 'IA non configurée sur le serveur' }, 501);
           const { ticket } = await req.json();
           const sels = Array.isArray(ticket?.selections) ? ticket.selections.slice(0, 20) : [];

@@ -425,7 +425,8 @@ async function pushApi(path, body) {
 let aiState = null; // null = pas encore demandé au serveur
 const aiOn = () => S.settings.aiOff !== true;
 async function aiAvailable() {
-  if (!aiOn() || !pushServer() || !S.settings.pushToken || !navigator.onLine) return false;
+  if (!aiOn() || !pushServer() || !navigator.onLine) return false;
+  if (!S.settings.pushToken) { pushToken(); await persist(); } // jeton de ce téléphone, gardé pour la suite
   if (aiState !== null) return aiState;
   try { const d = await (await fetch(`${pushServer()}/`)).json(); aiState = !!d.ai; } catch { return false; }
   return aiState;
