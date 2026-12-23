@@ -6,7 +6,7 @@ import {
   reverseTicketTxs, restakeTxs, fmtMoney,
 } from './engine.js';
 import { parseTicketText } from './parser.js';
-import { planOf, nextAction, projectToGoal, dashboardStats, DEFAULT_PLAN, stageBase, RELAY_FACTOR } from './plan.js';
+import { planOf, nextAction, projectToGoal, dashboardStats, DEFAULT_PLAN, stageBase, RELAY_FACTOR, palierHistory } from './plan.js';
 import { filterTickets, computeStats, summary, settledDate, ticketsCSV, transactionsCSV, ticketProfit } from './stats.js';
 import { listBookmakers, allAccounts, bmKey, adjustmentTx } from './books.js';
 import { checkTicket, splitEvent, wentLong } from './scores.js';
@@ -415,6 +415,12 @@ function scoreSection(t) {
   return `${box}${matchBlock}
     ${found || !aiState ? `<div class="sec">Score en direct <button data-act="score-refresh" data-id="${t.id}">Actualiser</button></div><div class="list">${rows}</div><p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.</p>` : ''}
     ${aiBlock}`;
+}
+/** Numéro du palier de ce pari dans sa montante (réglé : son rang ; en cours : le palier actuel). */
+function palierOfTicket(b, t) {
+  if (isSettled(t.status)) { const r = palierHistory(b, S.transactions, S.tickets).find((x) => x.ticket.id === t.id); return r ? String(r.palier) : "—"; }
+  const step = nextAction(b, S.transactions, S.tickets).step;
+  return step ? String(step) : "—";
 }
 const scoreVisible = (t) => scoresOn() && !isSettled(t.status) && (t.selections || []).length > 0;
 
@@ -1031,7 +1037,7 @@ views.ticket = (id) => {
   const info = [
     !settled && t.eventDate ? ['Match', esc(fmtDateTime(t.eventDate))] : null,
     t.competition ? ['Compétition', esc(t.competition)] : null,
-    t.ref ? ['Référence', esc(t.ref)] : null,
+    b ? ['Palier', esc(palierOfTicket(b, t))] : null,
     settled && t.settledAt ? ['Réglé le', esc(fmtDateTime(t.settledAt))] : null,
   ].filter(Boolean);
   return `<header class="top"><a class="icon-btn" href="javascript:history.back()">‹</a><h1 class="grow">${esc(ticketTitle(t))}<span class="sub">${esc([b ? b.name : 'Hors montante', t.bookmaker, t.sport].filter(Boolean).join(' · '))}</span></h1><button class="icon-btn" data-act="edit-ticket" data-id="${id}" aria-label="Modifier">✎</button></header>
