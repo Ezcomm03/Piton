@@ -380,18 +380,34 @@ function liveBadge(t) {
   return '';
 }
 /** Section « Score » de la page d'un ticket. */
+/** Sélections : un seul bloc par match, les choix en dessous (MyCombi = plusieurs choix sur un match). */
+function selectionsList(sels) {
+  const groups = [];
+  for (const s of sels) {
+    const k = (s.event || '—').trim().toLowerCase();
+    const g = groups.find((x) => x.k === k);
+    if (g) g.items.push(s); else groups.push({ k, event: s.event || '—', items: [s] });
+  }
+  return `<div class="list">${groups.map((g) => `<div class="item"><div class="grow"><div class="item-title">${esc(g.event)}</div>
+    <div class="picks">${g.items.map((s) => `<div class="pick"><div class="grow"><b>${esc(s.pick || '—')}</b>${s.market ? `<span class="muted small">${esc(s.market)}</span>` : ''}</div>${s.odds ? `<span class="amt">${oddsTxt(s.odds)}</span>` : ''}</div>`).join('')}</div></div></div>`).join('')}</div>`;
+}
+/** Résultat trouvé automatiquement (ESPN ou IA) : à confirmer, affiché en haut. */
+function proposalBox(t) {
+  if (!scoreVisible(t)) return '';
+  const p = liveScores.get(t.id)?.proposal;
+  if (!p?.status) return '';
+  return `<section class="card proposal">
+      <div><b>Résultat trouvé : ${OUT_LABEL[p.status]}</b>${p.why ? `<div class="small muted">${esc(p.why)}</div>` : ''}${p.by === 'ai' ? '<div class="tiny faint">Trouvé par l\'IA avec une recherche Google</div>' : ''}</div>
+      <p class="small muted">Vérifie que c'est bien ce qu'affiche ${esc(t.bookmaker || 'ton bookmaker')}, puis confirme. Rien n'est enregistré sans toi.</p>
+      <button class="btn primary" data-act="settle" data-id="${t.id}" data-s="${p.status}">Confirmer : ${OUT_LABEL[p.status]}</button></section>`;
+}
 function scoreSection(t) {
   if (!scoreVisible(t)) return '';
   const L = liveScores.get(t.id);
-  if (!L) return '<div class="sec">Le match</div><p class="small muted">Recherche du match…</p>';
+  if (!L) return '<details class="fold score-fold"><summary>Score en direct <small>· recherche…</small></summary></details>';
   const rows = L.results.map((x, i) => `<div class="item"><div class="grow"><div>${x.game ? scoreText(x) : esc(x.sel.event || '—')}</div>
       <div class="small muted">${x.game ? `${stateText(x.game)} · ${esc(x.game.leagueName || '')}` : esc(x.why || '')}${x.game && x.game.completed ? ` · ta sélection : <b>${x.outcome ? OUT_LABEL[x.outcome] : `à vérifier (${esc(x.why || '')})`}</b>` : ''}</div></div>
       ${x.game ? `<button class="btn small ghost" data-act="score-reject" data-id="${t.id}" data-i="${i}" title="Ce n'est pas le bon match">✕</button>` : (x.sel.espnReject || []).length ? `<button class="btn small ghost" data-act="score-unreject" data-id="${t.id}" data-i="${i}">Remettre</button>` : ''}</div>`).join('');
-  const p = L.proposal;
-  const box = p.status ? `<section class="card proposal">
-      <div><b>Résultat trouvé : ${OUT_LABEL[p.status]}</b>${p.why ? `<div class="small muted">${esc(p.why)}</div>` : ''}${p.by === 'ai' ? '<div class="tiny faint">Trouvé par l\'IA avec une recherche Google</div>' : ''}</div>
-      <p class="small muted">Vérifie que c'est bien ce qu'affiche ${esc(t.bookmaker || 'ton bookmaker')}, puis confirme. Rien n'est enregistré sans toi.</p>
-      <button class="btn primary" data-act="settle" data-id="${t.id}" data-s="${p.status}">Confirmer : ${OUT_LABEL[p.status]}</button></section>` : '';
   const found = L.results.some((x) => x.game);
   const ai = t.ai;
   const f = t.aiFind;
@@ -413,8 +429,9 @@ function scoreSection(t) {
   const aiBlock = aiSearch() ? `<div class="sec">Résultat par l'IA <button data-act="ai-check" data-id="${t.id}">Chercher maintenant</button></div>
     ${ai ? `<div class="list">${aiRows}</div><p class="tiny faint">Dernière recherche : ${fmtDateTime(new Date(ai.at).toISOString())}${ai.sources.length ? ` · sources : ${ai.sources.map((x) => `<a href="${esc(x.uri)}" target="_blank" rel="noopener">${esc(x.title)}</a>`).join(', ')}` : ''}</p>`
       : '<p class="small muted">L\'IA cherchera le résultat sur Google environ 2 h 30 après le début du match.</p>'}` : '';
-  return `${box}${matchBlock}
-    ${found || !aiSearch() ? `<div class="sec">Score en direct <button data-act="score-refresh" data-id="${t.id}">Actualiser</button></div><div class="list">${rows}</div><p class="small muted">Scores : ESPN (source publique non officielle). Si un match n'est pas le bon, touche ✕.${found ? '' : ' Pas trouvé ? Indique le résultat toi-même plus bas.'}</p>` : ''}
+  return `${matchBlock}
+    ${found || !aiSearch() ? `<details class="fold score-fold" ${found ? 'open' : ''}><summary>Score en direct <small>· ${found ? 'ESPN' : 'pas trouvé sur ESPN'}</small></summary><div class="fold-body"><div class="list">${rows}</div>
+      <div class="row between mt"><p class="tiny faint" style="margin:0">ESPN (source publique non officielle). Mauvais match ? Touche ✕.</p><button class="btn small ghost" data-act="score-refresh" data-id="${t.id}">Actualiser</button></div></div></details>` : ''}
     ${aiBlock}`;
 }
 /** Numéro du palier de ce pari dans sa montante (réglé : son rang ; en cours : le palier actuel). */
@@ -1039,26 +1056,28 @@ views.ticket = (id) => {
   const sig = b && !isSettled(t.status) ? riskSignal(b, { ...st, available: st.available + t.stake, exposed: st.exposed - t.stake }, t.stake, { dataComplete: totalOdds(t) > 1 }) : null;
   const settled = isSettled(t.status);
   const p = ticketProfit(t);
-  const resBtn = (s, l) => `<button class="btn ${t.status === s ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="${s}">${l}</button>`;
-  const info = [
-    !settled && t.eventDate ? ['Match', esc(fmtDateTime(t.eventDate))] : null,
-    t.competition ? ['Compétition', esc(t.competition)] : null,
-    b ? ['Palier', esc(palierOfTicket(b, t))] : null,
-    settled && t.settledAt ? ['Réglé le', esc(fmtDateTime(t.settledAt))] : null,
-  ].filter(Boolean);
-  return `<header class="top"><a class="icon-btn" href="javascript:history.back()">‹</a><h1 class="grow">${esc(ticketTitle(t))}<span class="sub">${esc([b ? b.name : 'Hors montante', t.bookmaker, t.sport].filter(Boolean).join(' · '))}</span></h1><button class="icon-btn" data-act="edit-ticket" data-id="${id}" aria-label="Modifier">✎</button></header>
+  const resBtn = (s, ic, l) => `<button class="res-btn r-${s} ${t.status === s ? 'on' : ''}" data-act="settle" data-id="${id}" data-s="${s}"><span class="ri">${ic}</span>${l}</button>`;
+  const meta = [
+    b ? `<span class="pill">Palier ${esc(palierOfTicket(b, t))}</span>` : '',
+    !settled && t.eventDate ? `<span class="pill">🕒 ${esc(fmtDateTime(t.eventDate))}</span>` : '',
+    settled && t.settledAt ? `<span class="pill">Réglé le ${esc(fmtDateTime(t.settledAt))}</span>` : '',
+    t.competition ? `<span class="pill">${esc(t.competition)}</span>` : '',
+  ].filter(Boolean).join('');
+  const nSel = (t.selections || []).length;
+  return `<header class="top"><a class="icon-btn" href="javascript:history.back()">‹</a><h1 class="grow">${esc(b ? b.name : 'Hors montante')}<span class="sub">${esc([t.bookmaker, t.sport].filter(Boolean).join(' · ') || 'Pari')}</span></h1><button class="icon-btn" data-act="edit-ticket" data-id="${id}" aria-label="Modifier">✎</button></header>
     <section class="card hero tk-hero">
       <div style="position:relative;z-index:1">${statusChip(t.status)} ${sig ? signalChip(sig) : ''}</div>
       <div class="calc" style="position:relative;z-index:1;margin-top:14px">
         <b>${money(t.stake, b)}</b><span>×</span><b>${oddsTxt(totalOdds(t))}</b><span>=</span><b class="res">${money(potentialReturn(t), b)}</b></div>
       <div class="small" style="position:relative;z-index:1;color:rgba(243,239,254,.75);margin-top:6px">${settled ? (t.status === 'void' ? 'Mise remboursée' : `Résultat : ${signedMoney(p, b)} · retour ${money(t.settledReturn, b)}`) : 'Mise × cote = gain possible'}</div>
+      ${meta ? `<div class="tk-meta">${meta}</div>` : ''}
     </section>
-    ${info.length ? `<section class="card"><div class="kv">${info.map(([k, v]) => `<div><span class="lbl">${k}</span><b>${v}</b></div>`).join('')}</div></section>` : ''}
-    ${(t.selections || []).length ? `<div class="sec">${t.selections.length > 1 ? `Sélections <span class="count">${t.selections.length}</span>` : 'Sélection'}</div><div class="list">${t.selections.map((s) => `<div class="item"><div class="grow"><div class="item-title">${esc(s.event || '—')}</div><div class="muted small">${esc([s.market, s.pick].filter(Boolean).join(' · '))}</div></div><div class="amt">${s.odds ? oddsTxt(s.odds) : ''}</div></div>`).join('')}</div>` : ''}
+    ${proposalBox(t)}
+    ${nSel ? `<div class="sec">${nSel > 1 ? `Combiné <span class="count">${nSel} sélections</span>` : 'Pari simple'}</div>${selectionsList(t.selections)}` : ''}
+    <div class="sec">Ton résultat</div>
+    <p class="small muted" style="margin-top:-4px">Ce qu'affiche ${esc(t.bookmaker || 'ton bookmaker')}. Pas sûr ? « À vérifier » : rien n'est compté.</p>
+    <div class="settle">${resBtn('won', '✓', 'Gagné')}${resBtn('lost', '✕', 'Perdu')}${resBtn('void', '↺', 'Remboursé')}${resBtn('cashout', '€', 'Cash-out')}${resBtn('review', '?', 'À vérifier')}${resBtn('pending', '⏱', 'En cours')}</div>
     ${scoreSection(t)}
-    <div class="sec">Résultat</div>
-    <p class="small muted" style="margin-top:-4px">Indique ce qu'affiche ${esc(t.bookmaker || 'ton bookmaker')}. Pas sûr ? « À vérifier » : rien n'est compté.</p>
-    <div class="settle">${resBtn('won', 'Gagné')}${resBtn('lost', 'Perdu')}${resBtn('void', 'Remboursé')}${resBtn('cashout', 'Cash-out')}${resBtn('review', 'À vérifier')}${resBtn('pending', 'En cours')}</div>
     ${t.imageId ? `<details class="fold"><summary>Capture du ticket</summary><div class="fold-body"><div class="shot"><img data-img="${t.imageId}" alt="Capture"></div><button class="btn small ghost mt" data-act="attach-image" data-id="${id}">Remplacer la capture</button></div></details>`
       : `<button class="btn block ghost mt" data-act="attach-image" data-id="${id}">📎 Joindre la capture du ticket</button>`}
     <input type="file" accept="image/*" id="attach-input" data-id="${id}" hidden>
