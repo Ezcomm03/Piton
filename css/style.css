@@ -370,3 +370,7 @@ input[type="datetime-local"]::-webkit-date-and-time-value, input[type="date"]::-
 .split b { font-variant-numeric: tabular-nums; }
 .split .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
 .split .sw.v { background: var(--violet2); } .split .sw.o { background: var(--orange); } .split .sw.g { background: rgba(255, 255, 255, .25); }
+
+.arch-row { margin-bottom: 10px; }
+.arch-row .mcard { margin-bottom: 6px; }
+.arch-row > .btn { width: 100%; }

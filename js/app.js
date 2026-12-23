@@ -660,7 +660,9 @@ views.bankrolls = () => {
   return `<header class="top"><h1>Montantes</h1><button class="btn small primary push" data-act="new-bankroll">＋ Nouvelle</button></header>
     ${groups.map((g) => {
       const list = S.bankrolls.filter((b) => b.status === g);
-      return list.length ? `<div class="sec">${label[g]} <span class="count">${list.length}</span></div>${list.map(montanteCard).join('')}` : '';
+      if (!list.length) return '';
+      if (g === 'archived') return `<details class="fold"><summary>Archivées <small>· ${list.length}</small></summary><div class="fold-body">${list.map((b) => `<div class="arch-row">${montanteCard(b)}<button class="btn small ghost" data-act="unarchive" data-id="${b.id}">Remettre en cours</button></div>`).join('')}</div></details>`;
+      return `<div class="sec">${label[g]} <span class="count">${list.length}</span></div>${list.map(montanteCard).join('')}`;
     }).join('') || '<section class="card empty"><p class="muted">Aucune montante pour l\'instant.</p><button class="btn primary" data-act="new-bankroll">Créer une montante</button></section>'}
     <p class="tiny faint center mt">Seuls les paris rattachés à une montante y sont comptés. Tes autres paris restent « hors montante ».</p>`;
 };
@@ -721,7 +723,7 @@ views.bankroll = (id) => {
         <div><span class="lbl">Bilan</span><b style="color:${d.netProfit >= 0 ? 'var(--pista)' : 'var(--neg)'}">${d.netProfit >= 0 ? '+' : ''}${money(d.netProfit, b)}</b></div>
       </div>
     </section>
-    ${nextCard(b)}
+    ${b.status === 'archived' ? `<section class="card row between"><span class="muted">Montante archivée</span><button class="btn small primary" data-act="unarchive" data-id="${id}">Remettre en cours</button></section>` : nextCard(b)}
     <div class="quick">
       <a class="main" href="#/scan?b=${id}"><i>＋</i>Ticket</a>
       <button data-act="withdraw" data-id="${id}"><i>↑</i>Retrait</button>
@@ -1092,7 +1094,7 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
-  <p class="small muted center">Piton v1.4.1 · usage personnel</p>`;
+  <p class="small muted center">Piton v1.4.2 · usage personnel</p>`;
 
 // ---------------- Bookmakers ----------------
 /** Champ « chez quel bookmaker » pour un mouvement d'argent d'une montante. */
@@ -1237,6 +1239,29 @@ function bmMoveSheet(k, type) {
       toast(`${isW ? 'Retrait' : 'Dépôt'} de ${balTxt(v)} noté chez ${a.name}.`); return true;
     },
   });
+}
+
+// ---------------- Archiver une montante ----------------
+async function setMontanteStatus(b, status) {
+  if (!b) return;
+  b.status = status;
+  log(status === 'archived' ? 'montante_archivée' : 'montante_réactivée', { bankrollId: b.id, summary: b.name });
+  await persist();
+  toast(status === 'archived' ? `« ${b.name} » archivée. Tu la retrouves en bas de l'onglet Montantes.` : `« ${b.name} » est de nouveau en cours.`);
+  if (status === 'archived') location.hash = '#/bankrolls'; else render();
+}
+async function archiveMontante(b) {
+  if (!b) return;
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  const open = S.tickets.filter((t) => t.bankrollId === b.id && !isSettled(t.status)).length;
+  const ok = await confirmSheet({
+    title: `Archiver « ${b.name} » ?`,
+    body: `<p>Elle disparaît de l'accueil et de la liste en cours. Rien n'est supprimé : ses paris restent dans l'historique et dans tes stats, et tu peux la remettre en cours quand tu veux.</p>
+      ${st.available > 0.004 ? `<p class="small warn">Il reste ${money(st.available, b)} dans sa cagnotte : ils ne comptent plus dans tes montantes en cours (ils restent sur ton compte ${esc((b.bookmakers || [])[0] || 'bookmaker')}, en « hors montante »).</p>` : ''}
+      ${open ? `<p class="small warn">${plural(open, 'pari')} encore en cours : pense à indiquer le résultat plus tard depuis l'historique.</p>` : ''}`,
+    ok: 'Archiver',
+  });
+  if (ok) setMontanteStatus(b, 'archived');
 }
 
 // ---------------- Formulaires bankroll & mouvements ----------------
@@ -1678,10 +1703,14 @@ document.addEventListener('click', async (e) => {
     }
     case 'more-actions': {
       const b = bk(id); if (!b) return;
-      const c = await choiceSheet({ title: b.name, body: '<p class="small muted">Autres actions sur cette montante.</p>', options: [['transfer', 'Transférer vers une autre montante', ''], ['simulate', 'Simuler une mise', ''], ['correction', 'Corriger un montant', ''], ['edit', 'Modifier la montante', ''], ['', 'Fermer', 'ghost']] });
+      const c = await choiceSheet({ title: b.name, body: '<p class="small muted">Autres actions sur cette montante.</p>', options: [['transfer', 'Transférer vers une autre montante', ''], ['simulate', 'Simuler une mise', ''], ['correction', 'Corriger un montant', ''], ['edit', 'Modifier la montante', ''],
+        b.status === 'active' ? ['archive', 'Archiver la montante', ''] : ['unarchive', 'Remettre en cours', ''], ['', 'Fermer', 'ghost']] });
       if (c === 'transfer') transferSheet(b); else if (c === 'simulate') simulateSheet(b); else if (c === 'correction') correctionSheet(b); else if (c === 'edit') bankrollForm(b);
+      else if (c === 'archive') archiveMontante(b); else if (c === 'unarchive') setMontanteStatus(b, 'active');
       break;
     }
+    case 'archive': archiveMontante(bk(id)); break;
+    case 'unarchive': setMontanteStatus(bk(id), 'active'); break;
     case 'push-on': enablePush(); break;
     case 'push-off': disablePush(); break;
     case 'push-test': try { const r = await pushApi('/test', {}); toast(r.devices ? 'Test envoyé : la notification arrive dans quelques secondes.' : 'Aucun appareil inscrit : réactive les notifications.', 5000); } catch (e) { toast(`Échec : ${e.message}`, 5000); } break;
