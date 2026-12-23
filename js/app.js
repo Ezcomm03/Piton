@@ -1092,7 +1092,7 @@ views.settings = () => `<header class="top"><a class="icon-btn" href="#/">‹</a
       <li>Les soldes sont recalculés à partir du journal : rien n'est effacé, chaque correction est tracée.</li>
     </ul></section>
   <section class="card"><h3>Zone sensible</h3><button class="btn danger ghost" data-act="wipe">Tout effacer sur ce téléphone</button></section>
-  <p class="small muted center">Piton v1.4 · usage personnel</p>`;
+  <p class="small muted center">Piton v1.4.1 · usage personnel</p>`;
 
 // ---------------- Bookmakers ----------------
 /** Champ « chez quel bookmaker » pour un mouvement d'argent d'une montante. */
@@ -1126,8 +1126,8 @@ views.books = (key) => {
   const check = cur.key === ''
     ? '<div class="check-line bad">⚠️ <span>Paris ou mouvements sans bookmaker : ouvre-les et indique le bookmaker.</span></div>'
     : cur.reported
-      ? `<div class="check-line ${cur.diff ? 'bad' : 'ok'}">${cur.diff ? '⚠️' : '✅'} <span>${cur.diff ? `Écart de <b>${cur.diff > 0 ? '+' : ''}${balTxt(cur.diff)}</b> avec le solde que tu as noté le ${fmtDate(cur.reported.date)} (${balTxt(cur.reported.amount)}).` : `Identique au solde de ${esc(name)} noté le ${fmtDate(cur.reported.date)}.`}</span></div>`
-      : `<div class="check-line">💡 <span>Note le solde affiché dans ${esc(name)} : Piton vérifiera que ses calculs collent.</span></div>`;
+      ? `<div class="check-line ok">✅ <span>Solde noté le ${fmtDate(cur.reported.date)}, mis à jour depuis avec tes paris de montante.</span></div>`
+      : `<div class="check-line">💡 <span>C'est le calcul de Piton. Touche le montant pour mettre ce qu'affiche ${esc(name)}.</span></div>`;
   return `${head}
     <section class="card hero">
       <div class="eyebrow">Bankroll totale</div>
@@ -1140,12 +1140,16 @@ views.books = (key) => {
     </section>
     <div class="bm-tabs">${list.map((a) => `<a class="${a.key === cur.key ? 'on' : ''}" href="#/books/${encodeURIComponent(a.key || '_')}"><span>${esc(a.name)}</span><small>${balTxt(a.balance)}</small></a>`).join('')}</div>
     <section class="card">
-      <div class="row between"><div><span class="lbl">Solde chez ${esc(name)}</span><div class="big">${balTxt(cur.balance)}</div></div>
-        ${cur.inPlay > 0 ? `<div class="right"><span class="lbl">En jeu</span><b>${balTxt(cur.inPlay)}</b></div>` : ''}</div>
+      ${cur.key !== '' ? `<button class="bal-edit" data-act="bm-real" data-k="${k}"><span class="lbl">Sur ton compte ${esc(name)}</span><span class="big">${balTxt(cur.balance)}</span><span class="pen">✎ Corriger</span></button>`
+        : `<span class="lbl">${esc(name)}</span><div class="big">${balTxt(cur.balance)}</div>`}
+      <div class="split">
+        ${cur.montantes.map((m) => `<a href="#/b/${m.id}"><span class="sw v"></span><span class="grow">${esc(m.name)}</span><b>${balTxt(m.available)}</b></a>`).join('')}
+        ${cur.inPlay > 0 ? `<div><span class="sw o"></span><span class="grow">En jeu (paris en cours)</span><b>${balTxt(cur.inPlay)}</b></div>` : ''}
+        ${cur.key !== '' && (cur.montantes.length || Math.abs(cur.outside) > 0.004) ? `<div><span class="sw g"></span><span class="grow">Hors montante</span><b class="${cur.outside < -0.004 ? 'neg' : ''}">${balTxt(cur.outside)}</b></div>` : ''}
+      </div>
       ${check}
-      ${cur.balance < 0 && cur.key !== '' ? '<p class="small warn">Solde négatif : il manque sûrement un dépôt ou l\'argent que tu avais déjà là-bas. Touche « Mon solde réel ».</p>' : ''}
-      ${cur.key !== '' ? `<div class="row gap mt"><button class="btn small primary grow" data-act="bm-real" data-k="${k}">Solde réel</button>
-        <button class="btn small grow" data-act="bm-move" data-k="${k}" data-type="deposit">Dépôt</button><button class="btn small grow" data-act="bm-move" data-k="${k}" data-type="withdrawal">Retrait</button></div>` : ''}
+      ${cur.outside < -0.004 && cur.key !== '' ? '<p class="small warn">Tes montantes valent plus que ce solde : touche « Corriger » et indique ce que tu as vraiment sur ton compte.</p>' : ''}
+      ${cur.key !== '' ? `<div class="row gap mt"><button class="btn small grow" data-act="bm-move" data-k="${k}" data-type="deposit">Dépôt</button><button class="btn small grow" data-act="bm-move" data-k="${k}" data-type="withdrawal">Retrait</button></div>` : ''}
     </section>
     <div class="tiles">
       <div class="tile ${s.profit > 0 ? 'hl' : s.profit < 0 ? 'hl-neg' : ''}"><span class="lbl">Bénéfice</span><b class="${s.profit > 0 ? 'pos' : s.profit < 0 ? 'neg' : ''}">${s.profit > 0 ? '+' : ''}${balTxt(s.profit)}</b></div>
@@ -1185,26 +1189,25 @@ function bmAddSheet() {
 
 function bmRealSheet(k) {
   const a = accountOf(k); if (!a) return;
-  openSheet(`<h2>Solde réel — ${esc(a.name)}</h2><form id="real-form" class="form">
-    <p class="small muted">Ouvre l'appli ${esc(a.name)} et recopie le solde affiché (hors paris en cours).</p>
-    <label>Solde affiché chez ${esc(a.name)}<input name="amount" inputmode="decimal" required autofocus></label>
-    <div id="real-prev" class="card small"></div>
-    <label class="check"><input type="checkbox" name="adjust" checked> Aligner le solde de Piton sur ce montant (l'écart est noté dans le journal)</label>
+  openSheet(`<h2>Combien as-tu sur ${esc(a.name)} ?</h2><form id="real-form" class="form">
+    <p class="small muted">Recopie le solde affiché dans l'appli ${esc(a.name)} (sans les paris en cours). Piton part de ce montant et le tient à jour avec tes montantes.</p>
+    <label>Solde ${esc(a.name)}<input name="amount" inputmode="decimal" required autofocus></label>
+    <div id="real-prev" class="small muted"></div>
     <div class="row gap"><button type="button" class="btn ghost grow" data-act="close-sheet">Annuler</button><button class="btn primary grow">Enregistrer</button></div></form>`, (el) => {
     const f = el.querySelector('#real-form');
     const upd = () => {
       const v = num(f.amount.value); const diff = round2(v - a.balance);
       el.querySelector('#real-prev').innerHTML = `<div>Calculé par Piton : <b>${balTxt(a.balance)}</b></div>${f.amount.value ? `<div>Écart : <b class="${diff ? 'warn' : 'pos'}">${diff > 0 ? '+' : ''}${balTxt(diff)}</b></div>
-        ${diff ? `<div class="muted">${a.moves.length || a.tickets.length ? 'Un écart vient souvent d\'un pari, d\'un dépôt, d\'un retrait ou d\'un bonus pas encore noté.' : 'Premier relevé : ce montant devient ton solde de départ chez ce bookmaker.'}</div>` : '<div class="pos">Tout colle ✓</div>'}` : ''}`;
+        ${diff ? '<div>La différence vient de tes paris hors montante, d\'un bonus ou d\'un mouvement pas noté : elle est gardée dans le journal, tes montantes ne bougent pas.</div>' : '<div class="pos">Tout colle ✓</div>'}` : ''}`;
     };
     f.addEventListener('input', upd); upd();
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       const v = round2(num(f.amount.value));
       S.books[a.key] = { ...(S.books[a.key] || {}), name: S.books[a.key]?.name || a.name, reported: { amount: v, date: new Date().toISOString() } };
-      const adj = f.adjust.checked ? adjustmentTx(a.key, a.name, a, v, makeTx) : null;
+      const adj = adjustmentTx(a.key, a.name, a, v, makeTx);
       await commit(adj ? [adj] : [], 'solde_réel', { summary: `${a.name} : ${v}${adj ? ` (ajustement ${adj.amount})` : ''}` });
-      closeSheet(); toast(adj ? `Solde ${a.name} aligné (${adj.amount > 0 ? '+' : ''}${balTxt(adj.amount)} noté dans le journal).` : 'Solde réel enregistré.'); render();
+      closeSheet(); toast(`Solde ${a.name} : ${balTxt(v)} ✓`); render();
     });
   });
 }
