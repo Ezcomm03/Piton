@@ -261,8 +261,8 @@ function nextCard(b) {
         `<div class="flow"><div><span class="lbl">Tu as</span><b>${money(a.available, b)}</b></div><span class="arr">→</span>
           <div class="out"><span class="lbl">Tu retires</span><b>${money(a.withdraw, b)}</b></div><span class="arr">→</span>
           <div><span class="lbl">Palier ${a.step}</span><b>${money(a.stake, b)}</b></div></div>`,
-        `<button class="btn primary" data-act="plan-withdraw" data-id="${b.id}" data-amount="${a.withdraw}">J'ai retiré ${money(a.withdraw, b)}</button>`,
-        'Le retrait se fait chez ton bookmaker : Piton ne touche jamais à ton argent.');
+        `<div class="row gap"><button class="btn primary grow" data-act="plan-withdraw" data-id="${b.id}" data-amount="${a.withdraw}">J'ai retiré…</button><a class="btn grow" href="#/scan?b=${b.id}">Je ne retire rien</a></div>`,
+        `Ce n'est qu'un conseil : retire plus ou moins (5 € au lieu de ${money(a.withdraw, b)}, ou 15 €…), Piton recalcule la suite. Le retrait se fait chez ton bookmaker.`);
     }
     case 'ready': {
       const n = a.nextRelayAt && a.stake > 0 && odds > 1 ? Math.max(1, Math.ceil(Math.log(a.nextRelayAt / a.stake) / Math.log(odds) - 1e-9)) : 0;
