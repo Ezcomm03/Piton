@@ -118,7 +118,6 @@ export function nextAction(bankroll, transactions, tickets) {
     };
   }
   if (!(st.available > 0.004)) return { ...base, kind: 'lost', stake: 0, withdraw: 0 };
-  if (bankroll.mode === 'semi') return { ...base, kind: 'free', stake: st.available, withdraw: 0 };
 
   const settled = mine.filter((t) => isSettled(t.status)).sort(byDate);
   const last = settled[settled.length - 1];
@@ -127,6 +126,10 @@ export function nextAction(bankroll, transactions, tickets) {
   const toRecover = Math.max(0, round2(st.netInvested - st.secured));
   const toGoal = Math.max(0, round2(goalTarget(bankroll, st) - st.secured));
   const d = relayDecision(st.available, stage, toRecover, toGoal);
+  if (bankroll.mode === 'semi') {
+    // Manuel : c'est toi qui décides ; Piton donne seulement sa suggestion.
+    return { ...base, kind: 'free', stake: st.available, withdraw: 0, suggest: { relay: d.relay, stake: d.stake, withdraw: d.withdraw, reason: d.reason, nextRelayAt: d.relay ? null : d.nextRelayAt }, stageBase: stage, toRecover };
+  }
   return {
     ...base, kind: d.relay ? 'withdraw' : 'ready', stake: d.stake, withdraw: d.withdraw, reason: d.reason,
     nextRelayAt: d.relay ? null : d.nextRelayAt, stageBase: stage, toRecover,
@@ -144,9 +147,9 @@ export function projectToGoal(bankroll, transactions, tickets, { max = 80 } = {}
   const target = goalTarget(bankroll, st);
   const rows = [];
   if (!Number.isFinite(target)) return { reachable: false, paliers: 0, rows, odds, probability: 0, reason: 'no_goal' };
-  if (bankroll.mode === 'semi') return { reachable: false, paliers: 0, rows, odds, probability: 0, reason: 'manual' };
 
-  const a = nextAction(bankroll, transactions, tickets);
+  let a = nextAction(bankroll, transactions, tickets);
+  if (a.kind === 'free') a = { ...a, kind: a.suggest.relay ? 'withdraw' : 'ready', stake: a.suggest.stake, withdraw: a.suggest.withdraw };
   if (a.kind === 'lost') return { reachable: false, paliers: 0, rows, odds, probability: 0, reason: 'lost' };
   let secured = st.secured; let base; let stake;
   if (a.kind === 'withdraw') { secured = round2(secured + a.withdraw); base = a.stake; stake = a.stake; } else { base = a.stageBase || a.stake; stake = a.stake; }

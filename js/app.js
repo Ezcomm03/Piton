@@ -40,6 +40,8 @@ function log(action, details = {}) {
 async function commit(txs, action, details) {
   for (const t of txs) S.transactions.push(t);
   if (action) log(action, details);
+  const closed = closeFinished();
+  if (closed) setTimeout(() => toast(closed > 1 ? `${closed} montantes terminées, rangées dans « Terminées ».` : 'Montante terminée : rangée dans « Terminées ».', 4500), 3800);
   await persist();
 }
 
@@ -207,7 +209,41 @@ function alertsFor() {
 const todoCard = (a) => `<a class="todo ${a.level}" href="${a.href}"><div class="ico">${a.icon}</div><div class="grow"><div class="t">${a.t}</div><div class="d">${a.d}</div></div><span class="go">›</span></a>`;
 
 /** Carte « prochaine étape » d'une montante : une seule chose à faire, bien visible. */
+/** Une montante est finie quand le dernier palier est perdu (cagnotte vide) ou que l'objectif est à l'abri. */
+function finishReason(b) {
+  const mine = S.tickets.filter((t) => t.bankrollId === b.id);
+  if (!mine.length || mine.some((t) => !isSettled(t.status))) return '';
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  if (st.goal && st.progress >= 1) return 'goal';
+  if (!(st.available > 0.004) && mine.some((t) => t.status === 'lost')) return 'lost';
+  return '';
+}
+/** Range d'office dans « Terminées » les montantes finies. */
+function closeFinished() {
+  let n = 0;
+  for (const b of S.bankrolls) {
+    if (b.status !== 'active' || b.reopened) continue;
+    const why = finishReason(b);
+    if (!why) continue;
+    b.status = 'done'; b.finishedAt = new Date().toISOString(); b.finishReason = why; n += 1;
+    log('montante_terminée', { bankrollId: b.id, summary: why === 'goal' ? 'objectif atteint' : 'dernier palier perdu' });
+  }
+  return n;
+}
+function doneCard(b) {
+  const st = computeBankroll(b, S.transactions, S.tickets);
+  const won = b.finishReason === 'goal' || (st.goal && st.progress >= 1);
+  const net = round2(st.secured + st.available - st.netInvested);
+  return `<section class="card next-card">
+    <div class="kicker">Montante terminée${b.finishedAt ? ` · ${fmtDate(b.finishedAt)}` : ''}</div>
+    <div class="title">${won ? 'Objectif atteint 🎉' : 'Le dernier palier est perdu'}</div>
+    <div class="why">Mis à l'abri : <b class="pos">${money(st.secured, b)}</b> · bilan : <b class="${net >= 0 ? 'pos' : 'neg'}">${signedMoney(net, b)}</b>${st.available > 0.004 ? `<br>Il reste ${money(st.available, b)} sur ton compte ${esc(b.bookmakers?.[0] || '')} : retire-le ou garde-le pour la prochaine.` : ''}</div>
+    <div class="row gap mt"><button class="btn primary grow" data-act="new-bankroll">Nouvelle montante</button>${st.available > 0.004 ? `<button class="btn grow" data-act="withdraw" data-id="${b.id}" data-amount="${st.available}">Retirer</button>` : ''}</div>
+    <div class="note"><button class="linkish" data-act="unarchive" data-id="${b.id}">Ce n'est pas fini ? Remettre en cours</button></div></section>`;
+}
+
 function nextCard(b) {
+  if (b.status === 'done') return doneCard(b);
   const a = nextAction(b, S.transactions, S.tickets);
   const st = computeBankroll(b, S.transactions, S.tickets);
   const odds = planOf(b).targetOdds;
@@ -235,12 +271,17 @@ function nextCard(b) {
         '', `<a class="btn primary" href="#/scan?b=${b.id}">Ajouter mon ticket</a>`,
         'Joue seulement si un pari te plaît. Une journée sans pari, c\'est normal.');
     }
-    case 'free':
-      return card(`Palier ${a.step} · Manuel`, `Cagnotte ${money(a.available, b)}`, 'Tu choisis ta mise et quand retirer.', '',
-        `<div class="row gap mt"><a class="btn primary grow" href="#/scan?b=${b.id}">Ajouter mon ticket</a><button class="btn grow" data-act="withdraw" data-id="${b.id}">Retirer</button></div>`);
+    case 'free': {
+      const s = a.suggest || {};
+      const sg = s.relay
+        ? `<div class="suggest"><b>Suggestion de Piton :</b> retire <b class="pos">${money(s.withdraw, b)}</b>, rejoue ${money(s.stake, b)}. ${{ recover: 'Ta cagnotte a doublé : récupère ce que tu as sorti de ta poche.', secure: 'Ta cagnotte a doublé : mets la moitié du gain à l\'abri.', goal: 'Ça suffit pour finir ton objectif.' }[s.reason] || ''}</div>`
+        : s.nextRelayAt ? `<div class="suggest"><b>Suggestion de Piton :</b> rejoue tout. Retrait conseillé quand ta cagnotte atteint <b>${money(s.nextRelayAt, b)}</b>.</div>` : '';
+      return card(`Palier ${a.step} · Manuel`, `Cagnotte ${money(a.available, b)}`, 'Tu choisis ta mise et quand retirer.', sg,
+        `<div class="row gap mt"><a class="btn primary grow" href="#/scan?b=${b.id}">Ajouter mon ticket</a><button class="btn grow" data-act="withdraw" data-id="${b.id}" ${s.relay ? `data-amount="${s.withdraw}"` : ''}>Retirer</button></div>`);
+    }
     case 'lost':
-      return card('Montante terminée', 'Le dernier palier est perdu', `Ce que tu as retiré reste à l'abri : <b class="pos">${money(st.secured, b)}</b>. Fais une pause ou relance avec un dépôt.`, '',
-        `<button class="btn" data-act="deposit" data-id="${b.id}">Relancer avec un dépôt</button>`);
+      return card('Montante terminée', 'Le dernier palier est perdu', `Ce que tu as retiré reste à l'abri : <b class="pos">${money(st.secured, b)}</b>.`, '',
+        `<button class="btn primary" data-act="new-bankroll">Nouvelle montante</button>`);
     default: return '';
   }
 }
@@ -286,8 +327,7 @@ function goalBlock(b) {
   const proj = projectToGoal(b, S.transactions, S.tickets);
   let hint = '';
   if (st.progress >= 1) hint = '<span class="pos">Objectif atteint 🎉</span>';
-  else if (b.mode === 'semi') hint = 'En Manuel, c\'est toi qui décides quand mettre à l\'abri.';
-  else if (proj.reachable) hint = `Encore <b>${plural(proj.paliers, 'palier')}</b> gagnés d'affilée à cote ${oddsTxt(proj.odds)} (chance : ${pct(proj.probability)}). Un palier perdu arrête tout : d'où les retraits à chaque relais.`;
+  else if (proj.reachable) hint = `Encore <b>${plural(proj.paliers, 'palier')}</b> gagnés d'affilée à cote ${oddsTxt(proj.odds)} (chance : ${pct(proj.probability)}). Un palier perdu arrête tout : d'où les retraits à chaque relais.${b.mode === 'semi' ? ' En Manuel, ce ne sont que des suggestions.' : ''}`;
   else if (proj.reason !== 'lost') hint = 'Objectif trop loin pour être estimé (plus de 80 paliers).';
   return `<section class="card goal"><div class="line"><span class="muted">Objectif</span><span><b class="pos">${money(st.progressValue, b)}</b> <span class="muted">/ ${money(st.goal, b)} à l'abri</span></span></div>
     ${progressBar(st.progress)}<div class="hint">${hint}</div></section>`;
@@ -1028,7 +1068,21 @@ async function saveDraft(form) {
     if (choice === 'none') { form.querySelector('[name=bankrollId]').value = 'none'; return saveDraft(form); }
   }
 
-  if (b && b.mode === 'semi') {
+  const extra = [];
+  if (b && !openHere.length) {
+    const st = computeBankroll(b, S.transactions, S.tickets);
+    const rest = round2(st.available - ticket.stake);
+    if (rest > 0.009 && ticket.stake > 0) {
+      const choice = await choiceSheet({
+        title: `Tu mises ${money(ticket.stake, b)}`,
+        body: `<p>Ta cagnotte est de <b>${money(st.available, b)}</b>. Il reste <b>${money(rest, b)}</b>.</p><p>Tu les as mis de côté ? Piton les compte comme retirés : la suite se calcule seulement sur ce que tu joues et gagnes.</p>`,
+        options: [['aside', `Oui, ${money(rest, b)} mis de côté`, 'primary'], ['keep', 'Non, ils restent dans la cagnotte', ''], ['', 'Annuler', 'ghost']],
+      });
+      if (!choice) return;
+      if (choice === 'aside') extra.push(makeTx(b.id, TX.WITHDRAWAL, rest, { note: 'Mis de côté en misant moins' }));
+    }
+  }
+  if (b && b.mode === 'semi' && !extra.length) {
     const st = computeBankroll(b, S.transactions, S.tickets);
     const ok = await confirmSheet({
       title: 'Valider la mise',
@@ -1039,7 +1093,7 @@ async function saveDraft(form) {
   }
 
   S.tickets.push(ticket);
-  const txs = b ? [makeTx(b.id, TX.STAKE, ticket.stake, { ticketId: ticket.id })] : [];
+  const txs = b ? [...extra, makeTx(b.id, TX.STAKE, ticket.stake, { ticketId: ticket.id })] : [];
   await commit(txs, 'ticket_ajouté', { ticketId: ticket.id, bankrollId: ticket.bankrollId, summary: `${ticketTitle(ticket)} — mise ${ticket.stake}, cote ${ticket.totalOdds}` });
   toast(b ? `Ticket enregistré dans ${b.name}.` : 'Ticket gardé dans l\'historique (sans montante).');
   setTimeout(() => refreshScores({ force: true }), 800);
@@ -1507,14 +1561,14 @@ function moneySheet({ title, b, fields = '', confirmLabel, onPreview, onSubmit, 
   });
 }
 
-function withdrawSheet(b, prefill) {
+function withdrawSheet(b, prefill, fromPlan = false) {
   moneySheet({
-    title: `Retrait — ${b.name}`, b, prefill, confirmLabel: 'Enregistrer le retrait',
-    fields: `${bmField(b)}<label class="check"><input type="checkbox" name="done" required> J'ai réellement effectué ce retrait chez le bookmaker</label>`,
+    title: fromPlan ? 'Combien as-tu retiré ?' : `Retrait — ${b.name}`, b, prefill, confirmLabel: 'Enregistrer le retrait',
+    fields: `${fromPlan ? `<p class="small muted" style="margin:0">Piton proposait ${money(prefill, b)}. Tu as gardé plus ou moins ? Mets le vrai montant : la suite est recalculée.</p>` : ''}${bmField(b)}<label class="check"><input type="checkbox" name="done" required> J'ai réellement effectué ce retrait chez le bookmaker</label>`,
     onPreview: (f) => {
       const st = computeBankroll(b, S.transactions, S.tickets);
       const sim = simulateWithdrawal(b, st, num(f.get('amount')));
-      return `<div>Disponible : ${money(sim.availableBefore, b)} → <b>${money(sim.availableAfter, b)}</b></div>
+      return `${sim.valid && num(f.get('amount')) ? `<div class="big-line">Ensuite tu rejoues <b>${money(sim.availableAfter, b)}</b></div>` : ''}<div>Disponible : ${money(sim.availableBefore, b)} → <b>${money(sim.availableAfter, b)}</b></div>
         <div>Sécurisé : ${money(sim.securedBefore, b)} → <b class="pos">${money(sim.securedAfter, b)}</b></div>
         <div>Toujours engagé : ${money(sim.exposedAfter, b)}</div>
         ${st.goal ? `<div>Objectif : ${Math.round(sim.progressAfter * 100)} %</div>` : ''}
@@ -1526,7 +1580,8 @@ function withdrawSheet(b, prefill) {
       const st = computeBankroll(b, S.transactions, S.tickets);
       if (!simulateWithdrawal(b, st, a).valid) { toast('Montant invalide.'); return false; }
       await commit([makeTx(b.id, TX.WITHDRAWAL, a, f.get('bookmaker') ? { bookmaker: f.get('bookmaker') } : {})], 'retrait_confirmé', { bankrollId: b.id, summary: `${a}` });
-      toast(`Retrait de ${money(a, b)} enregistré. Gains sécurisés mis à jour.`); return true;
+      const nx = nextAction(b, S.transactions, S.tickets);
+      toast(nx.kind === 'ready' || nx.kind === 'free' ? `Retrait de ${money(a, b)} enregistré. Palier ${nx.step} : ${money(nx.kind === 'free' ? nx.available : nx.stake, b)} à jouer.` : `Retrait de ${money(a, b)} enregistré.`, 5000); return true;
     },
   });
 }
@@ -1827,13 +1882,7 @@ document.addEventListener('click', async (e) => {
     case 'withdraw': withdrawSheet(bk(id), el.dataset.amount || ''); break;
     case 'plan-withdraw': {
       const b = bk(id); const amount = round2(num(el.dataset.amount));
-      if (b.mode === 'semi') { withdrawSheet(b, amount); break; }
-      const st = computeBankroll(b, S.transactions, S.tickets);
-      if (!simulateWithdrawal(b, st, amount).valid) { toast('Montant invalide.'); break; }
-      await commit([makeTx(b.id, TX.WITHDRAWAL, amount, { note: 'Retrait du plan' })], 'retrait_confirmé', { bankrollId: b.id, summary: `${amount} (plan)` });
-      const a = nextAction(b, S.transactions, S.tickets);
-      toast(`Retrait de ${money(amount, b)} sécurisé. Palier ${a.step} : ${money(a.stake, b)} à rejouer.`, 5000);
-      render(); break;
+      withdrawSheet(b, amount, true); break;
     }
     case 'deposit': depositSheet(bk(id)); break;
     case 'transfer': transferSheet(bk(id)); break;
@@ -1920,7 +1969,7 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'archive': archiveMontante(bk(id)); break;
-    case 'unarchive': setMontanteStatus(bk(id), 'active'); break;
+    case 'unarchive': { const b = bk(id); if (b.status === 'done') { b.reopened = true; delete b.finishReason; } setMontanteStatus(b, 'active'); break; }
     case 'push-on': enablePush(); break;
     case 'push-off': disablePush(); break;
     case 'push-test': try { const r = await pushApi('/test', {}); toast(r.devices ? 'Test envoyé : la notification arrive dans quelques secondes.' : 'Aucun appareil inscrit : réactive les notifications.', 5000); } catch (e) { toast(`Échec : ${e.message}`, 5000); } break;
@@ -1986,6 +2035,7 @@ window.addEventListener('hashchange', () => { closeSheet(); render(); window.scr
 // ---------------- Démarrage ----------------
 (async function init() {
   S = await db.loadState();
+  if (closeFinished()) await persist();
   db.requestPersist();
   render();
   aiAvailable().then((ok) => { if (ok && location.hash.startsWith('#/settings')) render(); });

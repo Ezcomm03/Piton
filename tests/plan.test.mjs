@@ -108,3 +108,17 @@ test('tableau de bord : seulement les paris de la montante', () => {
   const h = palierHistory(b, S.transactions, S.tickets);
   assert.equal(h[1].withdrawn, 10.5); assert.equal(h[2].palier, 3);
 });
+
+test('Manuel : Piton suggère le retrait et la projection va jusqu\'à l\'objectif', () => {
+  const b = { id: 'm', mode: 'semi', goal: 100, initial: 10, plan: { targetOdds: 2 } };
+  const txs = [{ id: 'd', bankrollId: 'm', type: 'deposit', amount: 10, date: '2026-01-01T00:00:00Z' }];
+  const a = nextAction(b, txs, []);
+  assert.equal(a.kind, 'free'); assert.equal(a.stake, 10);
+  assert.equal(a.suggest.relay, false); assert.equal(a.suggest.nextRelayAt, 20);
+  const p = projectToGoal(b, txs, []);
+  assert.ok(p.rows.length > 0); assert.equal(p.reachable, true);
+  const won = [...txs, { id: 's', bankrollId: 'm', type: 'stake', amount: 10, ticketId: 't', date: '2026-01-02T00:00:00Z' }, { id: 'r', bankrollId: 'm', type: 'settlement', amount: 20, ticketId: 't', date: '2026-01-03T00:00:00Z' }];
+  const tks = [{ id: 't', bankrollId: 'm', status: 'won', stake: 10, totalOdds: 2, settledReturn: 20, createdAt: '2026-01-02T00:00:00Z', settledAt: '2026-01-03T00:00:00Z' }];
+  const a2 = nextAction(b, won, tks);
+  assert.equal(a2.kind, 'free'); assert.equal(a2.suggest.relay, true); assert.equal(a2.suggest.withdraw, 10);
+});

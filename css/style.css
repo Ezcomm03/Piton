@@ -413,3 +413,8 @@ input[type="datetime-local"]::-webkit-date-and-time-value, input[type="date"]::-
 .pick { display: flex; align-items: center; gap: 10px; padding-left: 12px; border-left: 2px solid var(--violet); }
 .pick b { display: block; font-size: 15px; font-weight: 650; }
 .pick .muted { display: block; margin-top: 1px; }
+
+/* Suggestion en Manuel, ligne mise en avant dans les feuilles */
+.next-card .suggest { margin-top: 12px; padding: 10px 12px; border-radius: 14px; background: var(--pista-bg); font-size: 14px; line-height: 1.45; }
+.big-line { font-size: 16px; margin-bottom: 6px; }
+.linkish { background: none; border: 0; padding: 0; color: var(--violet3); font: inherit; text-decoration: underline; cursor: pointer; }
