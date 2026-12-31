@@ -7,6 +7,8 @@
 //      Aux suivants, on met de côté la moitié du gain fait depuis le dernier relais.
 //   4. La mise rejouée est arrondie à l'euro inférieur ; les centimes partent avec le retrait.
 //   5. Si la cagnotte suffit pour finir l'objectif, Piton propose de retirer ce qu'il manque.
+//   6. Bonus : un palier gagné à une cote plus haute que prévu rapporte un surplus ; Piton propose
+//      de mettre ce surplus à l'abri tout de suite, même hors relais. La suite repart du plan prévu.
 // Mode 'semi' = Manuel : l'utilisateur décide seul de ses mises et de ses retraits ; Piton suit et compte.
 import { TX, round2, isSettled, totalOdds, computeBankroll } from './engine.js';
 
@@ -14,6 +16,14 @@ export const DEFAULT_PLAN = { targetOdds: 1.5 };
 export const RELAY_FACTOR = 2;     // la cagnotte doit doubler pour déclencher un relais
 export const RELAY_SECURE = 0.5;   // part du gain depuis le dernier relais mise de côté
 export const ROUND_STEP = 1;       // mise rejouée arrondie à l'euro
+export const BONUS_GAP = 0.2;      // cote au moins 0,20 au-dessus de la cote visée pour parler de bonus
+export const BONUS_MIN = 1;        // bonus d'au moins 1 € pour proposer un retrait
+
+/** Surplus gagné par rapport à la cote visée (0 si la cote n'est pas nettement plus haute). */
+export function bonusOf(stake, odds, target) {
+  if (!(stake > 0) || !(odds >= target + BONUS_GAP)) return 0;
+  return round2(stake * (odds - target));
+}
 
 export const planOf = (b) => ({ ...DEFAULT_PLAN, ...(b.plan || {}) });
 
@@ -31,14 +41,20 @@ export function floorStep(v, step = ROUND_STEP) {
  * @param toGoal ce qu'il reste à sécuriser pour atteindre l'objectif (Infinity si aucun)
  * @returns {{ relay: boolean, stake, withdraw, reason, nextRelayAt }}
  */
-export function relayDecision(available, base, toRecover, toGoal = Infinity) {
+export function relayDecision(available, base, toRecover, toGoal = Infinity, bonus = 0) {
   const a = round2(available);
   if (toGoal > 0 && a >= toGoal) {
     const w = round2(toGoal);
     return { relay: true, reason: 'goal', withdraw: w, stake: round2(a - w), nextRelayAt: null };
   }
   const nextRelayAt = round2(base * RELAY_FACTOR);
-  if (a + 0.004 < nextRelayAt) return { relay: false, stake: a, withdraw: 0, nextRelayAt };
+  if (a + 0.004 < nextRelayAt) {
+    if (bonus >= BONUS_MIN && a - bonus > 0) {
+      const stake = floorStep(a - bonus) || round2(a - bonus);
+      return { relay: true, reason: 'bonus', bonus, stake, withdraw: round2(a - stake), nextRelayAt: round2(stake * RELAY_FACTOR) };
+    }
+    return { relay: false, stake: a, withdraw: 0, nextRelayAt };
+  }
   let keep;
   let reason;
   if (toRecover > 0.004) {
@@ -125,13 +141,17 @@ export function nextAction(bankroll, transactions, tickets) {
   const stage = stageBase(bankroll, transactions, tickets);
   const toRecover = Math.max(0, round2(st.netInvested - st.secured));
   const toGoal = Math.max(0, round2(goalTarget(bankroll, st) - st.secured));
-  const d = relayDecision(st.available, stage, toRecover, toGoal);
+  // Bonus : dernier palier gagné à une cote nettement plus haute que prévu, et pas encore de retrait depuis.
+  const target = Number(planOf(bankroll).targetOdds) > 1 ? Number(planOf(bankroll).targetOdds) : 1.5;
+  const wdAfter = lastWon && transactions.some((t) => t.bankrollId === bankroll.id && t.type === TX.WITHDRAWAL && t.date >= (lastWon.settledAt || ''));
+  const bonus = lastWon && lastWon.status === 'won' && !wdAfter ? bonusOf(Number(lastWon.stake), totalOdds(lastWon), target) : 0;
+  const d = relayDecision(st.available, stage, toRecover, toGoal, bonus);
   if (bankroll.mode === 'semi') {
     // Manuel : c'est toi qui décides ; Piton donne seulement sa suggestion.
-    return { ...base, kind: 'free', stake: st.available, withdraw: 0, suggest: { relay: d.relay, stake: d.stake, withdraw: d.withdraw, reason: d.reason, nextRelayAt: d.relay ? null : d.nextRelayAt }, stageBase: stage, toRecover };
+    return { ...base, kind: 'free', stake: st.available, withdraw: 0, suggest: { relay: d.relay, stake: d.stake, withdraw: d.withdraw, reason: d.reason, nextRelayAt: d.relay ? null : d.nextRelayAt, bonus: d.bonus || 0, lastOdds: lastWon ? totalOdds(lastWon) : 0, target }, stageBase: stage, toRecover };
   }
   return {
-    ...base, kind: d.relay ? 'withdraw' : 'ready', stake: d.stake, withdraw: d.withdraw, reason: d.reason,
+    ...base, kind: d.relay ? 'withdraw' : 'ready', stake: d.stake, withdraw: d.withdraw, reason: d.reason, bonus: d.bonus || 0, lastOdds: lastWon ? totalOdds(lastWon) : 0, target,
     nextRelayAt: d.relay ? null : d.nextRelayAt, stageBase: stage, toRecover,
     lastWon: lastWon ? { step: st.step - 1, stake: lastWon.stake, ret: lastWon.settledReturn } : null,
   };
@@ -143,29 +163,39 @@ export function nextAction(bankroll, transactions, tickets) {
  */
 export function projectToGoal(bankroll, transactions, tickets, { max = 80 } = {}) {
   const st = computeBankroll(bankroll, transactions, tickets);
-  const odds = Number(planOf(bankroll).targetOdds) > 1 ? Number(planOf(bankroll).targetOdds) : 1.5;
-  const target = goalTarget(bankroll, st);
+  const target = Number(planOf(bankroll).targetOdds) > 1 ? Number(planOf(bankroll).targetOdds) : 1.5;
+  // Cote de la projection : ta cote moyenne réellement jouée dans cette montante (dès 2 paris), sinon la cote visée.
+  const played = tickets.filter((t) => t.bankrollId === bankroll.id && t.status !== 'void').map(totalOdds).filter((o) => o > 1);
+  const odds = played.length >= 2 ? round2(played.reduce((x, o) => x + o, 0) / played.length) : target;
+  const basis = played.length >= 2 ? 'played' : 'target';
+  const goalAmt = goalTarget(bankroll, st);
   const rows = [];
-  if (!Number.isFinite(target)) return { reachable: false, paliers: 0, rows, odds, probability: 0, reason: 'no_goal' };
+  const out = (extra) => ({ reachable: false, paliers: 0, rows, odds, target, basis, probability: 0, ...extra });
+  if (!Number.isFinite(goalAmt)) return out({ reason: 'no_goal' });
 
   let a = nextAction(bankroll, transactions, tickets);
   if (a.kind === 'free') a = { ...a, kind: a.suggest.relay ? 'withdraw' : 'ready', stake: a.suggest.stake, withdraw: a.suggest.withdraw };
-  if (a.kind === 'lost') return { reachable: false, paliers: 0, rows, odds, probability: 0, reason: 'lost' };
-  let secured = st.secured; let base; let stake;
-  if (a.kind === 'withdraw') { secured = round2(secured + a.withdraw); base = a.stake; stake = a.stake; } else { base = a.stageBase || a.stake; stake = a.stake; }
+  if (a.kind === 'lost') return out({ reason: 'lost' });
+  let secured = st.secured; let base; let stake; let firstOdds = odds;
+  if (a.kind === 'withdraw') { secured = round2(secured + a.withdraw); base = a.stake; stake = a.stake; }
+  else if (a.kind === 'open') { base = stageBase(bankroll, transactions, tickets); stake = a.stake; firstOdds = a.stake > 0 ? a.potential / a.stake : odds; }
+  else { base = a.stageBase || a.stake; stake = a.stake; }
   let toRecover = Math.max(0, round2(st.netInvested - secured));
   let palier = st.step;
-  for (let i = 0; i < max && secured < target && stake > 0; i++) {
-    const ret = round2(stake * odds);
-    const d = relayDecision(ret, base, toRecover, round2(target - secured));
+  let prob = 1;
+  for (let i = 0; i < max && secured < goalAmt && stake > 0; i++) {
+    const o = i === 0 ? firstOdds : odds;
+    const ret = round2(stake * o);
+    const d = relayDecision(ret, base, toRecover, round2(goalAmt - secured), bonusOf(stake, o, target));
     secured = round2(secured + d.withdraw);
     toRecover = Math.max(0, round2(toRecover - d.withdraw));
-    rows.push({ palier, stake, odds, ret, withdraw: d.withdraw, relay: d.relay, secured });
+    rows.push({ palier, stake, odds: round2(o), ret, withdraw: d.withdraw, relay: d.relay, reason: d.reason, secured, current: i === 0 && a.kind === 'open' });
+    prob *= 1 / o;
     if (d.relay) base = d.stake;
     stake = d.stake; palier += 1;
   }
-  const reachable = secured >= target;
-  return { reachable, paliers: rows.length, rows, odds, probability: Math.pow(1 / odds, rows.length), target };
+  const reachable = secured >= goalAmt;
+  return { reachable, paliers: rows.length, rows, odds, target, basis, probability: prob, goal: goalAmt };
 }
 
 /** Chiffres du tableau de bord : uniquement les tickets de cette bankroll (pas les autres paris). */

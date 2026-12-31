@@ -256,7 +256,7 @@ function nextCard(b) {
         a.count > 1 ? `<p class="small warn">Plusieurs tickets dans la même montante : Piton calculera la suite quand tous seront réglés.</p><div class="list">${a.tickets.map(ticketRowNoMontante).join('')}</div>` : '',
         a.count > 1 ? '' : `<a class="btn violet" href="#/t/${a.ticket.id}">Indiquer le résultat</a>`);
     case 'withdraw': {
-      const why = { recover: 'Ta cagnotte a doublé : tu récupères l\'argent sorti de ta poche.', secure: 'Ta cagnotte a doublé depuis le dernier relais : la moitié du gain passe à l\'abri.', goal: 'Tu as de quoi finir ton objectif : retire ce qu\'il manque.' }[a.reason] || '';
+      const why = { recover: 'Ta cagnotte a doublé : tu récupères l\'argent sorti de ta poche.', secure: 'Ta cagnotte a doublé depuis le dernier relais : la moitié du gain passe à l\'abri.', goal: 'Tu as de quoi finir ton objectif : retire ce qu\'il manque.', bonus: `Ta cote ${oddsTxt(a.lastOdds)} a rapporté ${money(a.bonus, b)} de plus qu'à ${oddsTxt(a.target)} : on en profite, ce bonus passe à l'abri.` }[a.reason] || '';
       return card(`${a.lastWon ? `Palier ${a.lastWon.step} gagné ✓ · ` : ''}Relais`, `Retire ${money(a.withdraw, b)}`, why,
         `<div class="flow"><div><span class="lbl">Tu as</span><b>${money(a.available, b)}</b></div><span class="arr">→</span>
           <div class="out"><span class="lbl">Tu retires</span><b>${money(a.withdraw, b)}</b></div><span class="arr">→</span>
@@ -274,7 +274,7 @@ function nextCard(b) {
     case 'free': {
       const s = a.suggest || {};
       const sg = s.relay
-        ? `<div class="suggest"><b>Suggestion de Piton :</b> retire <b class="pos">${money(s.withdraw, b)}</b>, rejoue ${money(s.stake, b)}. ${{ recover: 'Ta cagnotte a doublé : récupère ce que tu as sorti de ta poche.', secure: 'Ta cagnotte a doublé : mets la moitié du gain à l\'abri.', goal: 'Ça suffit pour finir ton objectif.' }[s.reason] || ''}</div>`
+        ? `<div class="suggest"><b>Suggestion de Piton :</b> retire <b class="pos">${money(s.withdraw, b)}</b>, rejoue ${money(s.stake, b)}. ${{ recover: 'Ta cagnotte a doublé : récupère ce que tu as sorti de ta poche.', secure: 'Ta cagnotte a doublé : mets la moitié du gain à l\'abri.', goal: 'Ça suffit pour finir ton objectif.', bonus: `Ta cote ${oddsTxt(s.lastOdds)} a rapporté ${money(s.bonus, b)} de plus que prévu : profites-en.` }[s.reason] || ''}</div>`
         : s.nextRelayAt ? `<div class="suggest"><b>Suggestion de Piton :</b> rejoue tout. Retrait conseillé quand ta cagnotte atteint <b>${money(s.nextRelayAt, b)}</b>.</div>` : '';
       return card(`Palier ${a.step} · Manuel`, `Cagnotte ${money(a.available, b)}`, 'Tu choisis ta mise et quand retirer.', sg,
         `<div class="row gap mt"><a class="btn primary grow" href="#/scan?b=${b.id}">Ajouter mon ticket</a><button class="btn grow" data-act="withdraw" data-id="${b.id}" ${s.relay ? `data-amount="${s.withdraw}"` : ''}>Retirer</button></div>`);
@@ -310,11 +310,11 @@ function ladder(b) {
   const future = proj.rows.slice(1, 5);
   for (const r of future) {
     items.push(`<li class="plan"><div class="dot">${r.palier}</div><div class="info"><div class="l1">${money(r.stake, b)} → ${money(r.ret, b)}</div><div class="l2">Palier ${r.palier} · si gagné</div></div>
-      ${r.relay ? `<span class="tag">Retrait ${money(r.withdraw, b)}</span>` : ''}</li>`);
+      ${r.relay ? `<span class="tag">${r.reason === 'bonus' ? 'Bonus' : 'Retrait'} ${money(r.withdraw, b)}</span>` : ''}</li>`);
   }
   const top = [];
   if (proj.rows.length > 5) top.push(`<li class="more">… encore ${plural(proj.rows.length - 5, 'palier')} jusqu'à l'objectif</li>`);
-  if (b.goal) top.push(`<li class="plan goal"><div class="dot">🏁</div><div class="info"><div class="l1">Objectif ${money(b.goal, b)}</div><div class="l2">${proj.reachable ? `${plural(proj.paliers, 'palier')} gagnés d'affilée à cote ${oddsTxt(proj.odds)}` : 'Ce que tu veux mettre à l\'abri'}</div></div></li>`);
+  if (b.goal) top.push(`<li class="plan goal"><div class="dot">🏁</div><div class="info"><div class="l1">Objectif ${money(b.goal, b)}</div><div class="l2">${proj.reachable ? `${plural(proj.paliers, 'palier')} gagnés d'affilée à ${proj.basis === 'played' ? `ta cote moyenne ${oddsTxt(proj.odds)}` : `cote ${oddsTxt(proj.odds)}`}` : 'Ce que tu veux mettre à l\'abri'}</div></div></li>`);
   const bottom = past.length > shown.length ? `<div class="more">${plural(past.length - shown.length, 'palier')} plus tôt</div>` : '';
   if (!items.length) return '';
   return `<ol class="ladder">${top.reverse().join('')}${items.reverse().join('')}</ol>${bottom}`;
@@ -327,7 +327,7 @@ function goalBlock(b) {
   const proj = projectToGoal(b, S.transactions, S.tickets);
   let hint = '';
   if (st.progress >= 1) hint = '<span class="pos">Objectif atteint 🎉</span>';
-  else if (proj.reachable) hint = `Encore <b>${plural(proj.paliers, 'palier')}</b> gagnés d'affilée à cote ${oddsTxt(proj.odds)} (chance : ${pct(proj.probability)}). Un palier perdu arrête tout : d'où les retraits à chaque relais.${b.mode === 'semi' ? ' En Manuel, ce ne sont que des suggestions.' : ''}`;
+  else if (proj.reachable) hint = `Encore <b>${plural(proj.paliers, 'palier')}</b> gagnés d'affilée à ${proj.basis === 'played' ? `ta cote moyenne ${oddsTxt(proj.odds)}` : `cote ${oddsTxt(proj.odds)}`}${proj.basis === 'played' && Math.abs(proj.odds - proj.target) >= 0.05 ? ` (au lieu de ${oddsTxt(proj.target)} prévue)` : ''} (chance : ${pct(proj.probability)}). Recalculé à chaque pari. Un palier perdu arrête tout : d'où les retraits à chaque relais.${b.mode === 'semi' ? ' En Manuel, ce ne sont que des suggestions.' : ''}`;
   else if (proj.reason !== 'lost') hint = 'Objectif trop loin pour être estimé (plus de 80 paliers).';
   return `<section class="card goal"><div class="line"><span class="muted">Objectif</span><span><b class="pos">${money(st.progressValue, b)}</b> <span class="muted">/ ${money(st.goal, b)} à l'abri</span></span></div>
     ${progressBar(st.progress)}<div class="hint">${hint}</div></section>`;

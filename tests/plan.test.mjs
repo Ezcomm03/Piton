@@ -122,3 +122,42 @@ test('Manuel : Piton suggère le retrait et la projection va jusqu\'à l\'object
   const a2 = nextAction(b, won, tks);
   assert.equal(a2.kind, 'free'); assert.equal(a2.suggest.relay, true); assert.equal(a2.suggest.withdraw, 10);
 });
+
+const mk = (id, type, amount, date, extra = {}) => ({ id, bankrollId: 'z', type, amount, date, ...extra });
+const tk = (id, stake, odds, status, day) => ({ id, bankrollId: 'z', status, stake, totalOdds: odds, settledReturn: status === 'won' ? Math.round(stake * odds * 100) / 100 : 0, createdAt: `2026-01-${day}T10:00:00Z`, settledAt: `2026-01-${day}T20:00:00Z` });
+
+test('Auto : grosse cote gagnée → le bonus passe à l\'abri, même hors relais', () => {
+  const b = { id: 'z', mode: 'full', goal: 200, plan: { targetOdds: 1.5 } };
+  // 30 € de départ, déjà récupérés (retrait) : on simule une cagnotte de 30 sans argent de poche à récupérer
+  const txs = [mk('d', 'deposit', 30, '2026-01-01T00:00:00Z'), mk('s', 'stake', 30, '2026-01-02T10:00:00Z', { ticketId: 't' }), mk('r', 'settlement', 60, '2026-01-02T20:00:00Z', { ticketId: 't' })];
+  // cote 2 : 60 € = doublé → relais normal (récupération), pas de bonus
+  let a = nextAction(b, txs, [tk('t', 30, 2, 'won', '02')]);
+  assert.equal(a.reason, 'recover');
+  // hors relais : base 20, 20 € joués à 1,80 → 36 < 40 : bonus = 20 × (1,8 − 1,5) = 6
+  const txs2 = [mk('d', 'deposit', 30, '2026-01-01T00:00:00Z'), mk('w', 'withdrawal', 10, '2026-01-01T01:00:00Z'), mk('s', 'stake', 20, '2026-01-02T10:00:00Z', { ticketId: 't' }), mk('r', 'settlement', 36, '2026-01-02T20:00:00Z', { ticketId: 't' })];
+  a = nextAction(b, txs2, [tk('t', 20, 1.8, 'won', '02')]);
+  assert.equal(a.kind, 'withdraw'); assert.equal(a.reason, 'bonus'); assert.equal(a.withdraw, 6); assert.equal(a.stake, 30);
+  // une fois le bonus retiré, plus de nouveau bonus
+  a = nextAction(b, [...txs2, mk('w2', 'withdrawal', 6, '2026-01-02T21:00:00Z')], [tk('t', 20, 1.8, 'won', '02')]);
+  assert.equal(a.kind, 'ready'); assert.equal(a.stake, 30);
+  // cote juste au-dessus de la cote visée : pas de bonus
+  const txs3 = [mk('d', 'deposit', 30, '2026-01-01T00:00:00Z'), mk('w', 'withdrawal', 10, '2026-01-01T01:00:00Z'), mk('s', 'stake', 20, '2026-01-02T10:00:00Z', { ticketId: 't' }), mk('r', 'settlement', 32, '2026-01-02T20:00:00Z', { ticketId: 't' })];
+  a = nextAction(b, txs3, [tk('t', 20, 1.6, 'won', '02')]);
+  assert.equal(a.kind, 'ready');
+});
+
+test('Projection : ta cote moyenne jouée réduit le nombre de paliers, le pari en cours compte', () => {
+  const b = { id: 'z', mode: 'full', goal: 300, plan: { targetOdds: 1.5 } };
+  const txs = [mk('d', 'deposit', 10, '2026-01-01T00:00:00Z')];
+  const base = projectToGoal(b, txs, []);
+  assert.equal(base.basis, 'target');
+  const t1 = tk('a', 10, 1.75, 'won', '02'); const t2 = tk('c', 17.5, 1.75, 'won', '03');
+  const txs2 = [...txs, mk('s1', 'stake', 10, '2026-01-02T10:00:00Z', { ticketId: 'a' }), mk('r1', 'settlement', 17.5, '2026-01-02T20:00:00Z', { ticketId: 'a' }),
+    mk('w', 'withdrawal', 7.5, '2026-01-02T21:00:00Z'), mk('s2', 'stake', 10, '2026-01-03T10:00:00Z', { ticketId: 'c' })];
+  const open = { ...t2, stake: 10, status: 'pending', settledReturn: 0 };
+  const p = projectToGoal(b, txs2, [t1, open]);
+  assert.equal(p.basis, 'played'); assert.equal(p.odds, 1.75);
+  assert.equal(p.rows[0].current, true); assert.equal(p.rows[0].ret, 17.5);
+  const slow = projectToGoal({ ...b, id: 'z' }, txs2, [{ ...t1, totalOdds: 1.5 }, { ...open, totalOdds: 1.5 }]);
+  assert.ok(p.paliers < slow.paliers, `${p.paliers} < ${slow.paliers}`);
+});
